@@ -1,65 +1,111 @@
 name: Build SARVEX Android Debug APK
 
-# Restrict the workflow token to read-only repository access.
+# Restrict workflow token to strictly read-only repository contents.
 permissions:
   contents: read
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
+  # NOTE: launch-readiness.yml also builds an unsigned local-mode debug APK on
+  # pull_request -> main for src/** changes without VITE_SUPABASE_* variables.
+  # This workflow enforces security + frontend tests and validates required
+  # non-secret GitHub Actions Variables before compiling web/Android assets.
   pull_request:
     branches:
       - main
     paths:
+      - "src/**"
+      - "index.html"
+      - "package.json"
+      - "package-lock.json"
+      - "tsconfig*.json"
+      - "vite.config.*"
+      - "capacitor.config.ts"
+      - "android/**"
       - ".github/workflows/android-apk.yml"
+
+concurrency:
+  group: sarvex-android-debug-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-android-debug-apk:
-    name: Build Debug APK
+    name: Validate & Build Debug APK
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          # The build does not need to push commits or tags.
+          # Never persist git credentials in workspace.
           persist-credentials: false
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: "22"
           cache: npm
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
-          java-version: '21'
+          distribution: "temurin"
+          java-version: "21"
 
-      - name: Install npm dependencies
+      - name: Install locked dependencies
         run: npm ci
 
       - name: Run TypeScript lint check
         run: npm run lint
 
+      - name: Run Supabase client credential security tests
+        run: npm run test:security
+
+      - name: Run frontend store & AuthModal security tests
+        run: npm run test:frontend
+
+      - name: Validate public Supabase GitHub Actions Variables
+        env:
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
+        run: |
+          if [ -z "${VITE_SUPABASE_URL:-}" ] || [ -z "${VITE_SUPABASE_ANON_KEY:-}" ]; then
+            echo "::error::Missing required GitHub Actions Variables VITE_SUPABASE_URL and/or VITE_SUPABASE_ANON_KEY. Configure public project settings under Settings -> Secrets and variables -> Actions -> Variables (never use service_role or sb_secret_ keys)."
+            exit 1
+          fi
+          npx --no-install tsx -e "
+            import { validateSupabaseClientConfig } from './src/lib/supabaseConfigValidation';
+            const res = validateSupabaseClientConfig(
+              process.env.VITE_SUPABASE_URL || '',
+              process.env.VITE_SUPABASE_ANON_KEY || ''
+            );
+            if (!res.valid) {
+              console.error('::error::Invalid or unsafe Supabase client variable configuration:', res.message);
+              process.exit(1);
+            }
+            console.log('Verified non-secret public Supabase Actions Variables.');
+          "
+
       - name: Build production web bundle
         env:
-          # These are public client values (never use service_role or sb_secret_ here).
-          # The publishable key is designed to be embedded in browser/mobile clients.
-          VITE_SUPABASE_URL: https://lgeoxxvmsssazorubsvr.supabase.co
-          VITE_SUPABASE_ANON_KEY: sb_publishable_CcfCLJrv-maxAohKITaCQA_nEx94zqG
+          # Non-secret public values configured via GitHub Actions Variables only.
+          # Never use service_role or sb_secret_ credentials here.
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
         run: npm run build
 
       - name: Sync Capacitor Android project
-        run: npx cap sync android
+        run: npx --no-install cap sync android
 
-      - name: Verify no backup ZIPs are bundled
+      - name: Verify no backup ZIPs or secret keys are bundled
         run: |
           if find dist android/app/src/main/assets/public -type f -name "*.zip" | grep -q .; then
-            echo "Error: Backup ZIP files found in web or Android bundle."
+            echo "::error::Backup ZIP files found in web or Android bundle."
+            exit 1
+          fi
+          if grep -REq "sb_secret_[A-Za-z0-9_-]{10,}" dist android/app/src/main/assets/public; then
+            echo "::error::Secret key pattern detected in compiled web or Android assets."
             exit 1
           fi
 
@@ -70,8 +116,10 @@ jobs:
           ./gradlew assembleDebug
 
       - name: Upload Debug APK artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: sarvex-india-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
           if-no-files-found: error

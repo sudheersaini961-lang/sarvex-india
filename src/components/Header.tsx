@@ -44,6 +44,10 @@ export const Header: React.FC<HeaderProps> = ({
   const [pinInput, setPinInput] = useState('');
   const [showRoleMenu, setShowRoleMenu] = useState(false);
 
+  const { addresses } = useMarketplace();
+  const defaultAddressPin = addresses.find((a) => a.isDefault)?.pincode || addresses[0]?.pincode || currentUser?.pincode || '';
+  const activePin = deliveryPincode || defaultAddressPin;
+
   const cartItemsCount = cart.reduce((sum, item) => sum + item.quantity, 0);
   const [isSupabaseConnected, setIsSupabaseConnected] = useState(
     getStoredSupabaseConfig().isConfigured
@@ -61,7 +65,7 @@ export const Header: React.FC<HeaderProps> = ({
 
   const handlePinSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (pinInput.trim().length === 6) {
+    if (/^[1-9][0-9]{5}$/.test(pinInput.trim())) {
       setDeliveryPincode(pinInput.trim());
       setIsChangingPin(false);
     }
@@ -72,11 +76,14 @@ export const Header: React.FC<HeaderProps> = ({
       {/* Top Android Sub-bar: Delivery Location & Role Switcher */}
       <div className="flex items-center justify-between px-3 py-1.5 bg-[#172554] text-xs border-b border-blue-900/50">
         <button
-          onClick={() => setIsChangingPin(true)}
+          onClick={() => {
+            setPinInput(activePin);
+            setIsChangingPin(true);
+          }}
           className="flex items-center gap-1 text-blue-200 hover:text-white transition-colors"
         >
           <MapPin size={13} className="text-[#f97316]" />
-          <span>Deliver to: <strong className="text-white font-medium">{deliveryPincode || 'Select PIN code'}</strong></span>
+          <span>Deliver to: <strong className="text-white font-medium">{activePin || 'Select PIN code'}</strong></span>
           <span className="text-[10px] text-blue-300 underline ml-0.5">Change</span>
         </button>
 
@@ -101,9 +108,9 @@ export const Header: React.FC<HeaderProps> = ({
               onClick={() => setShowRoleMenu(!showRoleMenu)}
               className="flex items-center gap-1 bg-[#1e40af] hover:bg-blue-700 text-white px-2 py-0.5 rounded text-[11px] font-medium transition"
             >
-              {activeRole === 'customer' && <span className="flex items-center gap-1">👤 Buyer</span>}
-              {activeRole === 'seller' && <span className="flex items-center gap-1 text-amber-300">🏪 Seller</span>}
-              {activeRole === 'admin' && <span className="flex items-center gap-1 text-orange-400">🛡️ Admin</span>}
+              {activeRole === 'customer' && <span className="flex items-center gap-1">Buyer</span>}
+              {activeRole === 'seller' && <span className="flex items-center gap-1 text-amber-300">Seller</span>}
+              {activeRole === 'admin' && <span className="flex items-center gap-1 text-orange-400">Admin</span>}
             </button>
 
             {showRoleMenu && (
@@ -176,7 +183,7 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
             <p className="text-[9px] text-blue-200 tracking-wide font-medium -mt-1">
               {activeRole === 'seller'
-                ? '0% Commission Seller Hub'
+                ? 'Seller Storefront & Fulfillment'
                 : activeRole === 'admin'
                 ? 'Central Admin Operations'
                 : 'India’s Multi-Vendor Marketplace'}
@@ -243,7 +250,7 @@ export const Header: React.FC<HeaderProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search 10,000+ products, sarees, earbuds, kurtas..."
+              placeholder="Search products, sellers, or categories..."
               className="w-full bg-white text-gray-900 text-sm pl-9 pr-9 py-2 rounded-lg shadow-inner focus:outline-none focus:ring-2 focus:ring-[#f97316] placeholder:text-gray-400 font-normal"
             />
             {searchQuery && (

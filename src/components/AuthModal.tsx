@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, User, Mail, Phone, Lock, Eye, EyeOff, ShieldCheck, Store, LogIn, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { X, User, Eye, EyeOff, ShieldCheck, AlertCircle, CheckCircle2 } from 'lucide-react';
 import { useMarketplace } from '../lib/marketplaceStore';
 import { getSupabase } from '../lib/supabaseClient';
 import { UserRole } from '../types/marketplace';
@@ -10,7 +10,14 @@ interface AuthModalProps {
 }
 
 export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose }) => {
-  const { currentUser, loginUserWithSupabase, logoutUser, refreshCurrentUserRole } = useMarketplace();
+  const {
+    currentUser,
+    loginUserWithSupabase,
+    logoutUser,
+    refreshCurrentUserRole,
+    marketplaceWritesEnabled,
+    isSupabaseConnected,
+  } = useMarketplace();
 
   const [isSignUp, setIsSignUp] = useState(false);
   const [email, setEmail] = useState('');
@@ -43,18 +50,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose }) => {
       // The signed-in user's session JWT is sent automatically by Supabase.
       // The service-role key and allowlisted email remain server-side only.
       const { data, error } = await supabase.functions.invoke('bootstrap-first-admin', {
-        body: {}
+        body: {},
       });
 
       if (error) throw new Error(error.message || 'Initial admin verification failed.');
       if (!data?.success) throw new Error(data?.error || 'Initial admin setup is not available yet.');
 
-      const refreshed = await refreshCurrentUserRole();
-      if (!refreshed) throw new Error('Admin seat was assigned, but the app could not refresh your role. Sign out and sign in again.');
+      const refreshed = await refreshCurrentUserRole(true);
+      if (!refreshed) {
+        throw new Error(
+          'Admin seat was assigned, but the app could not verify your fresh role from the server. Sign out and sign in again.'
+        );
+      }
 
-      setAdminSetupMessage(data.already_admin
-        ? 'This account is already the verified SARVEX Admin.'
-        : 'Initial SARVEX Admin access verified successfully.');
+      setAdminSetupMessage(
+        data.already_admin
+          ? 'This account is already the verified SARVEX Admin.'
+          : 'Initial SARVEX Admin access verified successfully.'
+      );
     } catch (error: any) {
       setAdminSetupError(error?.message || 'Initial admin setup is not deployed or configured yet.');
     } finally {
@@ -80,7 +93,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose }) => {
     setIsSubmitting(true);
     const result = await loginUserWithSupabase(
       email.trim(),
-      password,
+      password.trim(),
       isSignUp,
       fullName.trim(),
       phone.trim(),
@@ -147,10 +160,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose }) => {
                     Only the verified email address configured by the SARVEX project owner can claim the one-time first Admin seat. Other accounts are rejected by the server.
                   </p>
                   {adminSetupMessage && (
-                    <p role="status" className="text-[11px] text-emerald-800 font-semibold">{adminSetupMessage}</p>
+                    <p role="status" className="text-[11px] text-emerald-800 font-semibold">
+                      {adminSetupMessage}
+                    </p>
                   )}
                   {adminSetupError && (
-                    <p role="alert" className="text-[11px] text-red-700">{adminSetupError}</p>
+                    <p role="alert" className="text-[11px] text-red-700">
+                      {adminSetupError}
+                    </p>
                   )}
                   <button
                     type="button"
@@ -165,7 +182,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose }) => {
 
               <button
                 onClick={() => {
-                  logoutUser();
+                  void logoutUser();
                   onClose();
                 }}
                 className="w-full py-2.5 bg-red-50 text-red-700 font-bold rounded-xl border border-red-200 hover:bg-red-100 transition tap-effect"
@@ -186,6 +203,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose }) => {
                 <div className="p-2.5 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs rounded-xl flex items-center gap-2">
                   <CheckCircle2 size={15} className="text-emerald-600 shrink-0" />
                   <span>{successMessage}</span>
+                </div>
+              )}
+
+              {isSignUp && !marketplaceWritesEnabled && (
+                <div className="p-2.5 bg-amber-50 border border-amber-200 text-amber-900 text-xs rounded-xl flex items-center gap-2">
+                  <AlertCircle size={15} className="shrink-0 text-amber-700" />
+                  <span>
+                    {isSupabaseConnected
+                      ? 'New account registration is paused while marketplace writes are frozen. Existing users can still sign in.'
+                      : 'Connect Supabase before creating a new account.'}
+                  </span>
                 </div>
               )}
 
@@ -299,13 +327,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose }) => {
 
               <button
                 type="submit"
-                disabled={isSubmitting}
-                className="w-full py-3 bg-[#f97316] hover:bg-orange-600 text-white font-black text-xs rounded-xl shadow-md transition tap-effect mt-2 disabled:opacity-50"
+                disabled={isSubmitting || (isSignUp && !marketplaceWritesEnabled)}
+                className="w-full py-3 bg-[#f97316] hover:bg-orange-600 text-white font-black text-xs rounded-xl shadow-md transition tap-effect mt-2 disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {isSubmitting
                   ? 'Connecting...'
                   : isSignUp
-                  ? 'Create SARVEX Account'
+                  ? !marketplaceWritesEnabled
+                    ? 'Registration Paused'
+                    : 'Create SARVEX Account'
                   : 'Sign In Now'}
               </button>
 
@@ -320,7 +350,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose }) => {
                 >
                   {isSignUp
                     ? 'Already have an account? Sign In'
-                    : "New to SARVEX? Create free account"}
+                    : 'New to SARVEX? Create free account'}
                 </button>
               </div>
             </form>

@@ -22,7 +22,98 @@ DO $$
 DECLARE
   pol RECORD;
   v_is_approved boolean;
+  v_can_manage_storage boolean := false;
+  v_storage_owner text;
+  -- Canonical anchored sub-patterns supporting both raw calls and PostgreSQL scalar-subquery optimization forms
+  v_uid CONSTANT text := '(?:\(\s*select\s+(?:auth\.)?uid\(\)(?:\s+as\s+[a-z_][a-z0-9_]*)?\s*\)|\(?(?:auth\.)?uid\(\)\)?)';
+  v_admin CONSTANT text := '(?:\(\s*select\s+(?:public\.)?is_sarvex_admin\(\)(?:\s+as\s+[a-z_][a-z0-9_]*)?\s*\)|\(?(?:public\.)?is_sarvex_admin\(\)\)?)';
+  v_uid_nn CONSTANT text := '\(?\s*' || v_uid || '\s+is\s+not\s+null\s*\)?';
+  v_eq_owner_uid CONSTANT text := '(?:\(?\s*' || v_uid || '\s*=\s*(?:[a-z_][a-z0-9_]*\.)?owner_id\s*\)?|\(?\s*(?:[a-z_][a-z0-9_]*\.)?owner_id\s*=\s*' || v_uid || '\s*\)?)';
+  v_eq_cust_uid CONSTANT text := '(?:\(?\s*' || v_uid || '\s*=\s*(?:[a-z_][a-z0-9_]*\.)?customer_id\s*\)?|\(?\s*(?:[a-z_][a-z0-9_]*\.)?customer_id\s*=\s*' || v_uid || '\s*\)?)';
+  v_eq_user_uid CONSTANT text := '(?:\(?\s*' || v_uid || '\s*=\s*(?:[a-z_][a-z0-9_]*\.)?user_id\s*\)?|\(?\s*(?:[a-z_][a-z0-9_]*\.)?user_id\s*=\s*' || v_uid || '\s*\)?)';
+  v_seller_owner CONSTANT text := '\(?\s*(?:public\.)?is_seller_shop_owner\(\s*(?:[a-z_][a-z0-9_]*\.)?seller_shop_id\s*\)\s*\)?';
+  v_approved_shop CONSTANT text := '\(?\s*(?:public\.)?is_approved_seller_shop\(\s*(?:[a-z_][a-z0-9_]*\.)?seller_shop_id\s*\)\s*\)?';
+  v_order_customer CONSTANT text := '\(?\s*(?:public\.)?is_order_customer\(\s*(?:[a-z_][a-z0-9_]*\.)?order_id\s*\)\s*\)?';
+  v_payout_owner CONSTANT text := '\(?\s*(?:public\.)?is_payout_shop_owner\(\s*(?:[a-z_][a-z0-9_]*\.)?seller_shop_id\s*\)\s*\)?';
+  v_legacy_uid_only CONSTANT text := '^\s*\(?\s*\(\s*select\s+(?:auth\.)?uid\(\)(?:\s+as\s+[a-z_][a-z0-9_]*)?\s*\)\s+is\s+not\s+null\s*\)?\s*$';
+  v_legacy_owner_eq CONSTANT text := '^\s*\(?\s*owner_id\s*=\s*\(\s*select\s+(?:auth\.)?uid\(\)(?:\s+as\s+[a-z_][a-z0-9_]*)?\s*\)\s*\)?\s*$';
 BEGIN
+  SELECT
+    (
+      pg_catalog.pg_get_userbyid(c.relowner) = current_user
+      OR pg_catalog.pg_has_role(current_user, c.relowner, 'MEMBER')
+      OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = current_user AND rolsuper)
+    ),
+    pg_catalog.pg_get_userbyid(c.relowner)
+  INTO v_can_manage_storage, v_storage_owner
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'storage'
+    AND c.relname = 'objects';
+
+  v_can_manage_storage := COALESCE(v_can_manage_storage, false);
+
+  -- Exact audited pre-drop list for the 16 SARVEX starter-schema policies only.
+  -- Matches strictly by schemaname, tablename, policyname, cmd, target_role, permissive='PERMISSIVE', qual, and with_check.
+  -- Altered, tampered, RESTRICTIVE, or unknown policies will NOT match here and are evaluated fail-closed below.
+  CREATE TEMP TABLE IF NOT EXISTS sarvex_legacy_policy_specs (
+    schemaname text NOT NULL,
+    tablename text NOT NULL,
+    policyname text NOT NULL,
+    cmd text NOT NULL,
+    target_role text NOT NULL,
+    permissive text NOT NULL DEFAULT 'PERMISSIVE',
+    qual_pattern text,
+    with_check_pattern text
+  ) ON COMMIT DROP;
+
+  TRUNCATE sarvex_legacy_policy_specs;
+
+  INSERT INTO sarvex_legacy_policy_specs
+    (schemaname, tablename, policyname, cmd, target_role, permissive, qual_pattern, with_check_pattern)
+  VALUES
+    ('public', 'customer_profiles', 'customer_profiles_create_policy', 'INSERT', 'public', 'PERMISSIVE', NULL, v_legacy_uid_only),
+    ('public', 'customer_profiles', 'customer_profiles_delete_policy', 'DELETE', 'public', 'PERMISSIVE', v_legacy_owner_eq, NULL),
+    ('public', 'customer_profiles', 'customer_profiles_read_policy',   'SELECT', 'public', 'PERMISSIVE', v_legacy_owner_eq, NULL),
+    ('public', 'customer_profiles', 'customer_profiles_update_policy', 'UPDATE', 'public', 'PERMISSIVE', v_legacy_owner_eq, v_legacy_owner_eq),
+    ('public', 'seller_shops',      'seller_shops_create_policy',      'INSERT', 'public', 'PERMISSIVE', NULL, v_legacy_uid_only),
+    ('public', 'seller_shops',      'seller_shops_delete_policy',      'DELETE', 'public', 'PERMISSIVE', v_legacy_owner_eq, NULL),
+    ('public', 'seller_shops',      'seller_shops_read_policy',        'SELECT', 'public', 'PERMISSIVE', v_legacy_owner_eq, NULL),
+    ('public', 'seller_shops',      'seller_shops_update_policy',      'UPDATE', 'public', 'PERMISSIVE', v_legacy_owner_eq, v_legacy_owner_eq),
+    ('public', 'products',          'products_create_policy',          'INSERT', 'public', 'PERMISSIVE', NULL, v_legacy_uid_only),
+    ('public', 'products',          'products_delete_policy',          'DELETE', 'public', 'PERMISSIVE', v_legacy_uid_only, NULL),
+    ('public', 'products',          'products_read_policy',            'SELECT', 'public', 'PERMISSIVE', v_legacy_uid_only, NULL),
+    ('public', 'products',          'products_update_policy',          'UPDATE', 'public', 'PERMISSIVE', v_legacy_uid_only, v_legacy_uid_only),
+    ('public', 'cart_items',        'cart_items_create_policy',        'INSERT', 'public', 'PERMISSIVE', NULL, v_legacy_uid_only),
+    ('public', 'cart_items',        'cart_items_delete_policy',        'DELETE', 'public', 'PERMISSIVE', v_legacy_owner_eq, NULL),
+    ('public', 'cart_items',        'cart_items_read_policy',          'SELECT', 'public', 'PERMISSIVE', v_legacy_owner_eq, NULL),
+    ('public', 'cart_items',        'cart_items_update_policy',        'UPDATE', 'public', 'PERMISSIVE', v_legacy_owner_eq, v_legacy_owner_eq);
+
+  FOR pol IN (
+    SELECT p.schemaname, p.tablename, p.policyname
+    FROM pg_policies p
+    JOIN sarvex_legacy_policy_specs l
+      ON l.schemaname = p.schemaname
+     AND l.tablename = p.tablename
+     AND l.policyname = p.policyname
+     AND l.cmd = p.cmd
+     AND l.permissive = p.permissive
+     AND p.roles::text[] = ARRAY[l.target_role]
+     AND (
+       (l.qual_pattern IS NULL AND p.qual IS NULL) OR
+       (l.qual_pattern IS NOT NULL AND p.qual IS NOT NULL AND p.qual ~* l.qual_pattern)
+     )
+     AND (
+       (l.with_check_pattern IS NULL AND p.with_check IS NULL) OR
+       (l.with_check_pattern IS NOT NULL AND p.with_check IS NOT NULL AND p.with_check ~* l.with_check_pattern)
+     )
+    WHERE p.schemaname = 'public'
+      AND p.tablename IN ('customer_profiles', 'seller_shops', 'products', 'cart_items')
+  ) LOOP
+    EXECUTE format('DROP POLICY IF EXISTS %I ON %I.%I', pol.policyname, pol.schemaname, pol.tablename);
+    RAISE NOTICE 'Dropped verified audited starter-schema legacy policy "%" on %.% before hardening', pol.policyname, pol.schemaname, pol.tablename;
+  END LOOP;
+
   -- Temporary table defining exact specifications for all approved managed SARVEX policies
   CREATE TEMP TABLE IF NOT EXISTS sarvex_approved_policy_specs (
     schemaname text NOT NULL,
@@ -37,216 +128,217 @@ BEGIN
 
   TRUNCATE sarvex_approved_policy_specs;
 
-  INSERT INTO sarvex_approved_policy_specs
+  INSERT INTO sarvex_approved_policy_specs 
     (schemaname, tablename, policyname, cmd, target_role, permissive, qual_pattern, with_check_pattern)
   VALUES
     -- customer_profiles
-    ('public', 'customer_profiles', 'Users view own profile or admin', 'SELECT', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?(auth\.)?uid\(\)\s*=\s*owner_id\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$', NULL),
-    ('public', 'customer_profiles', 'Users can create their own profile', 'INSERT', 'public', 'PERMISSIVE',
-     NULL, '^[\s\(\)]*\(?\(?(auth\.)?uid\(\)\s*=\s*owner_id\)?\s*and\s*\(?\(?account_role\s+is\s+null\)?\s*or\s*\(?account_role\s*=\s*''customer''(::text)?\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?\)?\)?[\s\(\)]*$'),
-    ('public', 'customer_profiles', 'Users can update their own profile details', 'UPDATE', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?(auth\.)?uid\(\)\s*=\s*owner_id\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$',
-     '^[\s\(\)]*\(?\(?(auth\.)?uid\(\)\s*=\s*owner_id\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$'),
+    ('public', 'customer_profiles', 'Users view own profile or admin', 'SELECT', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_eq_owner_uid || '\s+or\s+' || v_admin || '[\s\(\)]*$', NULL),
+    ('public', 'customer_profiles', 'Users can create their own profile', 'INSERT', 'public', 'PERMISSIVE', 
+     NULL, '^[\s\(\)]*' || v_eq_owner_uid || '\s+and\s+\(?\s*\(?\s*account_role\s+is\s+null\s*\)?\s+or\s+\(?\s*account_role\s*=\s*''customer''(?:::text)?\s*\)?\s+or\s+' || v_admin || '[\s\(\)]*$'),
+    ('public', 'customer_profiles', 'Users can update their own profile details', 'UPDATE', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_eq_owner_uid || '\s+or\s+' || v_admin || '[\s\(\)]*$', 
+     '^[\s\(\)]*' || v_eq_owner_uid || '\s+or\s+' || v_admin || '[\s\(\)]*$'),
 
     -- seller_shops
-    ('public', 'seller_shops', 'Sellers and Admins view seller shops', 'SELECT', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*(auth\.)?uid\(\)\s+is\s+not\s+null[\s\(\)]*and[\s\(\)]*owner_id\s*=\s*(auth\.)?uid\(\)[\s\(\)]*or[\s\(\)]*(public\.)?is_sarvex_admin\(\)[\s\(\)]*$', NULL),
-    ('public', 'seller_shops', 'Authenticated users can register a shop', 'INSERT', 'public', 'PERMISSIVE',
-      NULL, '^[\s\(\)]*\(?\(?approval_status\s*=\s*''pending''(::text)?\)?\s*and\s*\(?\(?(auth\.)?uid\(\)\s*=\s*owner_id\)?\)?\)?[\s\(\)]*$'),
-    ('public', 'seller_shops', 'Sellers can update their own shop details', 'UPDATE', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?owner_id\s*=\s*(auth\.)?uid\(\)\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$',
-     '^[\s\(\)]*\(?\(?owner_id\s*=\s*(auth\.)?uid\(\)\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$'),
-    ('public', 'seller_shops', 'Public can view approved seller shops', 'SELECT', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?approval_status\s*=\s*''approved''(::text)?\)?[\s\(\)]*$', NULL),
+    ('public', 'seller_shops', 'Sellers and Admins view seller shops', 'SELECT', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_uid_nn || '\s+and\s+' || v_eq_owner_uid || '[\s\(\)]*\s+or\s+' || v_admin || '[\s\(\)]*$', NULL),
+    ('public', 'seller_shops', 'Authenticated users can register a shop', 'INSERT', 'public', 'PERMISSIVE', 
+     NULL, '^[\s\(\)]*\(?\s*approval_status\s*=\s*''pending''(?:::text)?\s*\)?\s+and\s+' || v_eq_owner_uid || '[\s\(\)]*$'),
+    ('public', 'seller_shops', 'Sellers can update their own shop details', 'UPDATE', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_eq_owner_uid || '\s+or\s+' || v_admin || '[\s\(\)]*$', 
+     '^[\s\(\)]*' || v_eq_owner_uid || '\s+or\s+' || v_admin || '[\s\(\)]*$'),
+    ('public', 'seller_shops', 'Public can view approved seller shops', 'SELECT', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*\(?\s*approval_status\s*=\s*''approved''(?:::text)?\s*\)?[\s\(\)]*$', NULL),
 
     -- products
-    ('public', 'products', 'Public can view products from approved shops', 'SELECT', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?(\(?(public\.)?is_approved_seller_shop\(\s*seller_shop_id\s*\)\)?|EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+(public\.)?seller_shops\s+[a-z_]*\s*WHERE\s+[a-z_.]*id\s*=\s*(products\.)?seller_shop_id\s*AND\s+[a-z_.]*approval_status\s*=\s*''approved''(::text)?\s*\))\s*or\s*\(?(public\.)?is_seller_shop_owner\(\s*seller_shop_id\s*\)\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$', NULL),
-    ('public', 'products', 'Sellers can add products to their own shop', 'INSERT', 'public', 'PERMISSIVE',
-     NULL, '^[\s\(\)]*\(?\(?(public\.)?is_seller_shop_owner\(\s*seller_shop_id\s*\)\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$'),
-    ('public', 'products', 'Sellers can update products in their own shop', 'UPDATE', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?(public\.)?is_seller_shop_owner\(\s*seller_shop_id\s*\)\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$',
-     '^[\s\(\)]*\(?\(?(public\.)?is_seller_shop_owner\(\s*seller_shop_id\s*\)\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$'),
-    ('public', 'products', 'Sellers can delete products from their own shop', 'DELETE', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?(public\.)?is_seller_shop_owner\(\s*seller_shop_id\s*\)\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$', NULL),
+    ('public', 'products', 'Public can view products from approved shops', 'SELECT', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*(?:' || v_approved_shop || '|\(?\s*EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+(?:public\.)?seller_shops(?:\s+[a-z_][a-z0-9_]*)?\s+WHERE\s+\(?\s*(?:\(?\s*(?:(?:[a-z_][a-z0-9_]*\.)?id\s*=\s*(?:products\.)?seller_shop_id|(?:products\.)?seller_shop_id\s*=\s*(?:[a-z_][a-z0-9_]*\.)?id)\s*\)?\s+AND\s+\(?\s*(?:[a-z_][a-z0-9_]*\.)?approval_status\s*=\s*''approved''(?:::text)?\s*\)?|\(?\s*(?:[a-z_][a-z0-9_]*\.)?approval_status\s*=\s*''approved''(?:::text)?\s*\)?\s+AND\s+\(?\s*(?:(?:[a-z_][a-z0-9_]*\.)?id\s*=\s*(?:products\.)?seller_shop_id|(?:products\.)?seller_shop_id\s*=\s*(?:[a-z_][a-z0-9_]*\.)?id)\s*\)?)\s*\)?\s*\)\s*\)?)\s+or\s+' || v_seller_owner || '\s+or\s+' || v_admin || '[\s\(\)]*$', NULL),
+    ('public', 'products', 'Sellers can add products to their own shop', 'INSERT', 'public', 'PERMISSIVE', 
+     NULL, '^[\s\(\)]*' || v_seller_owner || '\s+or\s+' || v_admin || '[\s\(\)]*$'),
+    ('public', 'products', 'Sellers can update products in their own shop', 'UPDATE', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_seller_owner || '\s+or\s+' || v_admin || '[\s\(\)]*$', 
+     '^[\s\(\)]*' || v_seller_owner || '\s+or\s+' || v_admin || '[\s\(\)]*$'),
+    ('public', 'products', 'Sellers can delete products from their own shop', 'DELETE', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_seller_owner || '\s+or\s+' || v_admin || '[\s\(\)]*$', NULL),
 
     -- cart_items
-    ('public', 'cart_items', 'Users can view only their own cart items', 'SELECT', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?(auth\.)?uid\(\)\s*=\s*owner_id\)?[\s\(\)]*$', NULL),
-    ('public', 'cart_items', 'Users can insert into their own cart', 'INSERT', 'public', 'PERMISSIVE',
-     NULL, '^[\s\(\)]*\(?(auth\.)?uid\(\)\s*=\s*owner_id\)?[\s\(\)]*$'),
-    ('public', 'cart_items', 'Users can update their own cart items', 'UPDATE', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?(auth\.)?uid\(\)\s*=\s*owner_id\)?[\s\(\)]*$',
-     '^[\s\(\)]*\(?(auth\.)?uid\(\)\s*=\s*owner_id\)?[\s\(\)]*$'),
-    ('public', 'cart_items', 'Users can delete their own cart items', 'DELETE', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?(auth\.)?uid\(\)\s*=\s*owner_id\)?[\s\(\)]*$', NULL),
+    ('public', 'cart_items', 'Users can view only their own cart items', 'SELECT', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_eq_owner_uid || '[\s\(\)]*$', NULL),
+    ('public', 'cart_items', 'Users can insert into their own cart', 'INSERT', 'public', 'PERMISSIVE', 
+     NULL, '^[\s\(\)]*' || v_eq_owner_uid || '[\s\(\)]*$'),
+    ('public', 'cart_items', 'Users can update their own cart items', 'UPDATE', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_eq_owner_uid || '[\s\(\)]*$', 
+     '^[\s\(\)]*' || v_eq_owner_uid || '[\s\(\)]*$'),
+    ('public', 'cart_items', 'Users can delete their own cart items', 'DELETE', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_eq_owner_uid || '[\s\(\)]*$', NULL),
 
     -- orders
-    ('public', 'orders', 'Customers and Admins view relevant orders', 'SELECT', 'public', 'PERMISSIVE',
-      '.*customer_id.*order_has_seller_item.*is_sarvex_admin.*', NULL),
-    ('public', 'orders', 'Customers and Sellers view relevant orders', 'SELECT', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?\(?(auth\.)?uid\(\)\s+is\s+not\s+null\s*and\s*\(?customer_id\s*=\s*(auth\.)?uid\(\)\)?\)?\s*or\s*\(?(public\.)?is_seller_shop_owner\(.*\)\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$', NULL),
-    ('public', 'orders', 'Only admins or trusted procedures create orders', 'INSERT', 'public', 'PERMISSIVE',
-     NULL, '^[\s\(\)]*\(?(public\.)?is_sarvex_admin\(\)\)?[\s\(\)]*$'),
-    ('public', 'orders', 'Customers insert their own orders', 'INSERT', 'public', 'PERMISSIVE',
-     NULL, '^[\s\(\)]*\(?(auth\.)?uid\(\)\s*=\s*customer_id\)?[\s\(\)]*$'),
-    ('public', 'orders', 'Only Admins can update global order status', 'UPDATE', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?(public\.)?is_sarvex_admin\(\)\)?[\s\(\)]*$',
-     '^[\s\(\)]*\(?(public\.)?is_sarvex_admin\(\)\)?[\s\(\)]*$'),
+    ('public', 'orders', 'Customers and Admins view relevant orders', 'SELECT', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_uid_nn || '\s+and\s+' || v_eq_cust_uid || '[\s\(\)]*(?:\s+or\s+\(?\s*(?:public\.)?order_has_seller_item\(\s*id\s*\)\s*\)?)?\s+or\s+' || v_admin || '[\s\(\)]*$', NULL),
+    ('public', 'orders', 'Customers and Sellers view relevant orders', 'SELECT', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_uid_nn || '\s+and\s+' || v_eq_cust_uid || '[\s\(\)]*\s+or\s+(?:\(?\s*(?:public\.)?is_seller_shop_owner\(\s*(?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*\s*\)\s*\)?|\(?\s*(?:public\.)?order_has_seller_item\(\s*id\s*\)\s*\)?)\s+or\s+' || v_admin || '[\s\(\)]*$', NULL),
+    ('public', 'orders', 'Only admins or trusted procedures create orders', 'INSERT', 'public', 'PERMISSIVE', 
+     NULL, '^[\s\(\)]*' || v_admin || '[\s\(\)]*$'),
+    ('public', 'orders', 'Customers insert their own orders', 'INSERT', 'public', 'PERMISSIVE', 
+     NULL, '^[\s\(\)]*' || v_eq_cust_uid || '[\s\(\)]*$'),
+    ('public', 'orders', 'Only Admins can update global order status', 'UPDATE', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$', 
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$'),
 
     -- order_items
-    ('public', 'order_items', 'View order items', 'SELECT', 'public', 'PERMISSIVE',
-      '^[\s\(\)]*(auth\.)?uid\(\)[\s\(\)]*is[\s\(\)]*not[\s\(\)]*null[\s\(\)]*and[\s\(\)]*(public\.)?is_order_customer\(\s*order_id\s*\)[\s\(\)]*or[\s\(\)]*(public\.)?is_seller_shop_owner\(\s*seller_shop_id\s*\)[\s\(\)]*or[\s\(\)]*(public\.)?is_sarvex_admin\(\)[\s\(\)]*$', NULL),
-    ('public', 'order_items', 'Only admins or trusted procedures insert order items', 'INSERT', 'public', 'PERMISSIVE',
-     NULL, '^[\s\(\)]*\(?(public\.)?is_sarvex_admin\(\)\)?[\s\(\)]*$'),
-    ('public', 'order_items', 'Customers insert order items for their own orders', 'INSERT', 'public', 'PERMISSIVE',
-     NULL, '^[\s\(\)]*\(?(public\.)?is_order_customer\(\s*order_id\s*\)\)?[\s\(\)]*$'),
-    ('public', 'order_items', 'Sellers can update only their own order items status', 'UPDATE', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?(public\.)?is_seller_shop_owner\(\s*seller_shop_id\s*\)\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$',
-     '^[\s\(\)]*\(?\(?(public\.)?is_seller_shop_owner\(\s*seller_shop_id\s*\)\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$'),
+    ('public', 'order_items', 'View order items', 'SELECT', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_uid_nn || '\s+and\s+' || v_order_customer || '[\s\(\)]*\s+or\s+' || v_seller_owner || '\s+or\s+' || v_admin || '[\s\(\)]*$', NULL),
+    ('public', 'order_items', 'Only admins or trusted procedures insert order items', 'INSERT', 'public', 'PERMISSIVE', 
+     NULL, '^[\s\(\)]*' || v_admin || '[\s\(\)]*$'),
+    ('public', 'order_items', 'Customers insert order items for their own orders', 'INSERT', 'public', 'PERMISSIVE', 
+     NULL, '^[\s\(\)]*' || v_order_customer || '[\s\(\)]*$'),
+    ('public', 'order_items', 'Sellers can update only their own order items status', 'UPDATE', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_seller_owner || '\s+or\s+' || v_admin || '[\s\(\)]*$', 
+     '^[\s\(\)]*' || v_seller_owner || '\s+or\s+' || v_admin || '[\s\(\)]*$'),
 
     -- reviews
-    ('public', 'reviews', 'Public can view all reviews', 'SELECT', 'public', 'PERMISSIVE',
+    ('public', 'reviews', 'Public can view all reviews', 'SELECT', 'public', 'PERMISSIVE', 
      '^[\s\(\)]*true[\s\(\)]*$', NULL),
-    ('public', 'reviews', 'Verified buyers can submit reviews', 'INSERT', 'public', 'PERMISSIVE',
-      NULL, '^[\s\(\)]*(auth\.)?uid\(\)[\s\(\)]*is[\s\(\)]*not[\s\(\)]*null[\s\(\)]*and[\s\(\)]*customer_id[\s\(\)]*=[\s\(\)]*(auth\.)?uid\(\)[\s\(\)]*$'),
-    ('public', 'reviews', 'Customers can update their own reviews', 'UPDATE', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?(auth\.)?uid\(\)\s*=\s*customer_id\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$',
-     '^[\s\(\)]*\(?\(?(auth\.)?uid\(\)\s*=\s*customer_id\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$'),
-    ('public', 'reviews', 'Customers can delete their own reviews', 'DELETE', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?(auth\.)?uid\(\)\s*=\s*customer_id\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$', NULL),
+    ('public', 'reviews', 'Verified buyers can submit reviews', 'INSERT', 'public', 'PERMISSIVE', 
+     NULL, '^[\s\(\)]*' || v_uid_nn || '\s+and\s+' || v_eq_cust_uid || '[\s\(\)]*$'),
+    ('public', 'reviews', 'Customers can update their own reviews', 'UPDATE', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_eq_cust_uid || '\s+or\s+' || v_admin || '[\s\(\)]*$', 
+     '^[\s\(\)]*' || v_eq_cust_uid || '\s+or\s+' || v_admin || '[\s\(\)]*$'),
+    ('public', 'reviews', 'Customers can delete their own reviews', 'DELETE', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_eq_cust_uid || '\s+or\s+' || v_admin || '[\s\(\)]*$', NULL),
 
     -- review_helpful_votes
-    ('public', 'review_helpful_votes', 'Users view own review votes', 'SELECT', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?(auth\.)?uid\(\)\s*=\s*user_id\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$', NULL),
-    ('public', 'review_helpful_votes', 'Only admins or trusted procedures insert review votes', 'INSERT', 'public', 'PERMISSIVE',
-     NULL, '^[\s\(\)]*\(?(public\.)?is_sarvex_admin\(\)\)?[\s\(\)]*$'),
-    ('public', 'review_helpful_votes', 'Users can insert their own review vote', 'INSERT', 'public', 'PERMISSIVE',
-     NULL, '^[\s\(\)]*\(?(auth\.)?uid\(\)\s*=\s*user_id\)?[\s\(\)]*$'),
-    ('public', 'review_helpful_votes', 'Only admins manage review votes', 'UPDATE', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?(public\.)?is_sarvex_admin\(\)\)?[\s\(\)]*$',
-     '^[\s\(\)]*\(?(public\.)?is_sarvex_admin\(\)\)?[\s\(\)]*$'),
-    ('public', 'review_helpful_votes', 'Only admins delete review votes', 'DELETE', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?(public\.)?is_sarvex_admin\(\)\)?[\s\(\)]*$', NULL),
+    ('public', 'review_helpful_votes', 'Users view own review votes', 'SELECT', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_eq_user_uid || '\s+or\s+' || v_admin || '[\s\(\)]*$', NULL),
+    ('public', 'review_helpful_votes', 'Only admins or trusted procedures insert review votes', 'INSERT', 'public', 'PERMISSIVE', 
+     NULL, '^[\s\(\)]*' || v_admin || '[\s\(\)]*$'),
+    ('public', 'review_helpful_votes', 'Users can insert their own review vote', 'INSERT', 'public', 'PERMISSIVE', 
+     NULL, '^[\s\(\)]*' || v_eq_user_uid || '[\s\(\)]*$'),
+    ('public', 'review_helpful_votes', 'Only admins manage review votes', 'UPDATE', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$', 
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$'),
+    ('public', 'review_helpful_votes', 'Only admins delete review votes', 'DELETE', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$', NULL),
 
     -- wishlist_items
-    ('public', 'wishlist_items', 'Users can manage their own wishlist', 'ALL', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?(auth\.)?uid\(\)\s*=\s*owner_id\)?[\s\(\)]*$',
-     '^[\s\(\)]*\(?(auth\.)?uid\(\)\s*=\s*owner_id\)?[\s\(\)]*$'),
+    ('public', 'wishlist_items', 'Users can manage their own wishlist', 'ALL', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_eq_owner_uid || '[\s\(\)]*$', 
+     '^[\s\(\)]*' || v_eq_owner_uid || '[\s\(\)]*$'),
 
     -- categories
-    ('public', 'categories', 'Public read categories', 'SELECT', 'public', 'PERMISSIVE',
+    ('public', 'categories', 'Public read categories', 'SELECT', 'public', 'PERMISSIVE', 
      '^[\s\(\)]*true[\s\(\)]*$', NULL),
-    ('public', 'categories', 'Admins manage categories', 'ALL', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?(public\.)?is_sarvex_admin\(\)\)?[\s\(\)]*$',
-     '^[\s\(\)]*\(?(public\.)?is_sarvex_admin\(\)\)?[\s\(\)]*$'),
+    ('public', 'categories', 'Admins manage categories', 'ALL', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$', 
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$'),
+    ('public', 'categories', 'Admins insert categories', 'INSERT', 'public', 'PERMISSIVE',
+     NULL, '^[\s\(\)]*' || v_admin || '[\s\(\)]*$'),
+    ('public', 'categories', 'Admins update categories', 'UPDATE', 'public', 'PERMISSIVE',
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$',
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$'),
+    ('public', 'categories', 'Admins delete categories', 'DELETE', 'public', 'PERMISSIVE',
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$', NULL),
 
     -- sarvex_admin_allowlist
-    ('public', 'sarvex_admin_allowlist', 'Only admins view admin allowlist', 'SELECT', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?(public\.)?is_sarvex_admin\(\)\)?[\s\(\)]*$', NULL),
-    ('public', 'sarvex_admin_allowlist', 'Only admins manage admin allowlist', 'ALL', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?(public\.)?is_sarvex_admin\(\)\)?[\s\(\)]*$',
-     '^[\s\(\)]*\(?(public\.)?is_sarvex_admin\(\)\)?[\s\(\)]*$'),
+    ('public', 'sarvex_admin_allowlist', 'Only admins view admin allowlist', 'SELECT', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$', NULL),
+    ('public', 'sarvex_admin_allowlist', 'Only admins manage admin allowlist', 'ALL', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$', 
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$'),
 
     -- order_idempotency_keys
-    ('public', 'order_idempotency_keys', 'Users view own idempotency keys', 'SELECT', 'public', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?(auth\.)?uid\(\)\s*=\s*customer_id\)?\s*or\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$', NULL),
+    ('public', 'order_idempotency_keys', 'Users view own idempotency keys', 'SELECT', 'public', 'PERMISSIVE', 
+     '^[\s\(\)]*' || v_eq_cust_uid || '\s+or\s+' || v_admin || '[\s\(\)]*$', NULL),
+
+    -- customer_addresses
+    ('public', 'customer_addresses', 'Users manage their own addresses', 'ALL', 'public', 'PERMISSIVE',
+     '^[\s\(\)]*' || v_eq_owner_uid || '\s+or\s+' || v_admin || '[\s\(\)]*$',
+     '^[\s\(\)]*' || v_eq_owner_uid || '\s+or\s+' || v_admin || '[\s\(\)]*$'),
+
+    -- banners
+    ('public', 'banners', 'Public view active banners', 'SELECT', 'public', 'PERMISSIVE',
+     '^[\s\(\)]*\(?\s*is_active(?:\s*=\s*true)?\s*\)?\s+or\s+\(?\s*' || v_admin || '[\s\(\)]*$', NULL),
+    ('public', 'banners', 'Admins manage banners', 'ALL', 'public', 'PERMISSIVE',
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$',
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$'),
+    ('public', 'banners', 'Admins insert banners', 'INSERT', 'public', 'PERMISSIVE',
+     NULL, '^[\s\(\)]*' || v_admin || '[\s\(\)]*$'),
+    ('public', 'banners', 'Admins update banners', 'UPDATE', 'public', 'PERMISSIVE',
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$',
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$'),
+    ('public', 'banners', 'Admins delete banners', 'DELETE', 'public', 'PERMISSIVE',
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$', NULL),
+
+    -- seller_payouts
+    ('public', 'seller_payouts', 'Sellers and Admins view seller payouts', 'SELECT', 'public', 'PERMISSIVE',
+     '^[\s\(\)]*' || v_uid_nn || '\s+and\s+' || v_payout_owner || '[\s\(\)]*\s+or\s+\(?\s*' || v_admin || '[\s\(\)]*$', NULL),
+    ('public', 'seller_payouts', 'Admins manage seller payouts', 'ALL', 'public', 'PERMISSIVE',
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$',
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$'),
+    ('public', 'seller_payouts', 'Admins insert seller payouts', 'INSERT', 'public', 'PERMISSIVE',
+     NULL, '^[\s\(\)]*' || v_admin || '[\s\(\)]*$'),
+    ('public', 'seller_payouts', 'Admins update seller payouts', 'UPDATE', 'public', 'PERMISSIVE',
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$',
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$'),
+    ('public', 'seller_payouts', 'Admins delete seller payouts', 'DELETE', 'public', 'PERMISSIVE',
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$', NULL),
+
+    -- admin_audit_logs
+    ('public', 'admin_audit_logs', 'Only admins view audit logs', 'SELECT', 'public', 'PERMISSIVE',
+     '^[\s\(\)]*' || v_admin || '[\s\(\)]*$', NULL),
 
     -- storage.objects (product-images bucket)
-    ('storage', 'objects', 'Public can view product images', 'SELECT', 'public', 'PERMISSIVE',
+    ('storage', 'objects', 'Public can view product images', 'SELECT', 'public', 'PERMISSIVE', 
      '^[\s\(\)]*\(?bucket_id\s*=\s*''product-images''(::text)?\)?[\s\(\)]*$', NULL),
-    ('storage', 'objects', 'Approved sellers upload product images', 'INSERT', 'authenticated', 'PERMISSIVE',
-     NULL, '^[\s\(\)]*\(?\(?\(?bucket_id\s*=\s*''product-images''(::text)?\)?\s*and\s*\(?\(?\(?storage\.foldername\(name\)\)?\[1\]\s*=\s*\(?(auth\.)?uid\(\)\)?::text\)?\)?\s*and\s*\(?EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+(public\.)?seller_shops.*approval_status\s*=\s*''approved''.*\)\)?\)?[\s\(\)]*$'),
-    ('storage', 'objects', 'Approved sellers update own product images', 'UPDATE', 'authenticated', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?\(?bucket_id\s*=\s*''product-images''(::text)?\)?\s*and\s*\(?\(?\(?storage\.foldername\(name\)\)?\[1\]\s*=\s*\(?(auth\.)?uid\(\)\)?::text\)?\)?\s*and\s*\(?EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+(public\.)?seller_shops.*approval_status\s*=\s*''approved''.*\)\)?\)?[\s\(\)]*$',
-     '^[\s\(\)]*\(?\(?\(?bucket_id\s*=\s*''product-images''(::text)?\)?\s*and\s*\(?\(?\(?storage\.foldername\(name\)\)?\[1\]\s*=\s*\(?(auth\.)?uid\(\)\)?::text\)?\)?\s*and\s*\(?EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+(public\.)?seller_shops.*approval_status\s*=\s*''approved''.*\)\)?\)?[\s\(\)]*$'),
-    ('storage', 'objects', 'Approved sellers delete own product images', 'DELETE', 'authenticated', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?\(?bucket_id\s*=\s*''product-images''(::text)?\)?\s*and\s*\(?\(?\(?storage\.foldername\(name\)\)?\[1\]\s*=\s*\(?(auth\.)?uid\(\)\)?::text\)?\)?\s*and\s*\(?EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+(public\.)?seller_shops.*approval_status\s*=\s*''approved''.*\)\)?\)?[\s\(\)]*$', NULL),
-    ('storage', 'objects', 'Admins manage all product images', 'ALL', 'authenticated', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?bucket_id\s*=\s*''product-images''(::text)?\)?\s*and\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$',
-     '^[\s\(\)]*\(?\(?bucket_id\s*=\s*''product-images''(::text)?\)?\s*and\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$'),
+    ('storage', 'objects', 'Approved sellers upload product images', 'INSERT', 'authenticated', 'PERMISSIVE', 
+     NULL, '^[\s\(\)]*\(?\s*\(?\s*bucket_id\s*=\s*''product-images''(?:::text)?\s*\)?\s*and\s*\(?\s*\(?\s*storage\.foldername\(\s*name\s*\)\s*\)?\s*\[1\]\s*=\s*\(?\s*' || v_uid || '\s*\)?::text\s*\)?\s*\)?\s*and\s*\(?\s*EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+(?:public\.)?seller_shops(?:\s+[a-z_][a-z0-9_]*)?\s+WHERE\s+\(?\s*(?:' || v_eq_owner_uid || '\s+and\s+\(?\s*(?:[a-z_][a-z0-9_]*\.)?approval_status\s*=\s*''approved''(?:::text)?\s*\)?|\(?\s*(?:[a-z_][a-z0-9_]*\.)?approval_status\s*=\s*''approved''(?:::text)?\s*\)?\s+and\s+' || v_eq_owner_uid || ')\s*\)?\s*\)\s*\)?[\s\(\)]*$'),
+    ('storage', 'objects', 'Approved sellers update own product images', 'UPDATE', 'authenticated', 'PERMISSIVE', 
+     '^[\s\(\)]*\(?\s*\(?\s*bucket_id\s*=\s*''product-images''(?:::text)?\s*\)?\s*and\s*\(?\s*\(?\s*storage\.foldername\(\s*name\s*\)\s*\)?\s*\[1\]\s*=\s*\(?\s*' || v_uid || '\s*\)?::text\s*\)?\s*\)?\s*and\s*\(?\s*EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+(?:public\.)?seller_shops(?:\s+[a-z_][a-z0-9_]*)?\s+WHERE\s+\(?\s*(?:' || v_eq_owner_uid || '\s+and\s+\(?\s*(?:[a-z_][a-z0-9_]*\.)?approval_status\s*=\s*''approved''(?:::text)?\s*\)?|\(?\s*(?:[a-z_][a-z0-9_]*\.)?approval_status\s*=\s*''approved''(?:::text)?\s*\)?\s+and\s+' || v_eq_owner_uid || ')\s*\)?\s*\)\s*\)?[\s\(\)]*$', 
+     '^[\s\(\)]*\(?\s*\(?\s*bucket_id\s*=\s*''product-images''(?:::text)?\s*\)?\s*and\s*\(?\s*\(?\s*storage\.foldername\(\s*name\s*\)\s*\)?\s*\[1\]\s*=\s*\(?\s*' || v_uid || '\s*\)?::text\s*\)?\s*\)?\s*and\s*\(?\s*EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+(?:public\.)?seller_shops(?:\s+[a-z_][a-z0-9_]*)?\s+WHERE\s+\(?\s*(?:' || v_eq_owner_uid || '\s+and\s+\(?\s*(?:[a-z_][a-z0-9_]*\.)?approval_status\s*=\s*''approved''(?:::text)?\s*\)?|\(?\s*(?:[a-z_][a-z0-9_]*\.)?approval_status\s*=\s*''approved''(?:::text)?\s*\)?\s+and\s+' || v_eq_owner_uid || ')\s*\)?\s*\)\s*\)?[\s\(\)]*$'),
+    ('storage', 'objects', 'Approved sellers delete own product images', 'DELETE', 'authenticated', 'PERMISSIVE', 
+     '^[\s\(\)]*\(?\s*\(?\s*bucket_id\s*=\s*''product-images''(?:::text)?\s*\)?\s*and\s*\(?\s*\(?\s*storage\.foldername\(\s*name\s*\)\s*\)?\s*\[1\]\s*=\s*\(?\s*' || v_uid || '\s*\)?::text\s*\)?\s*\)?\s*and\s*\(?\s*EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+(?:public\.)?seller_shops(?:\s+[a-z_][a-z0-9_]*)?\s+WHERE\s+\(?\s*(?:' || v_eq_owner_uid || '\s+and\s+\(?\s*(?:[a-z_][a-z0-9_]*\.)?approval_status\s*=\s*''approved''(?:::text)?\s*\)?|\(?\s*(?:[a-z_][a-z0-9_]*\.)?approval_status\s*=\s*''approved''(?:::text)?\s*\)?\s+and\s+' || v_eq_owner_uid || ')\s*\)?\s*\)\s*\)?[\s\(\)]*$', NULL),
+    ('storage', 'objects', 'Admins manage all product images', 'ALL', 'authenticated', 'PERMISSIVE', 
+     '^[\s\(\)]*\(?\s*bucket_id\s*=\s*''product-images''(?:::text)?\s*\)?\s*and\s*' || v_admin || '[\s\(\)]*$', 
+     '^[\s\(\)]*\(?\s*bucket_id\s*=\s*''product-images''(?:::text)?\s*\)?\s*and\s*' || v_admin || '[\s\(\)]*$'),
 
     -- storage.objects (seller-kyc-documents bucket)
-    ('storage', 'objects', 'Sellers upload own KYC documents', 'INSERT', 'authenticated', 'PERMISSIVE',
+    ('storage', 'objects', 'Sellers upload own KYC documents', 'INSERT', 'authenticated', 'PERMISSIVE', 
      NULL, '^[\s\(\)]*\(?\(?bucket_id\s*=\s*''seller-kyc-documents''(::text)?\)?\s*and\s*\(?\(?\(?storage\.foldername\(name\)\)?\[1\]\s*=\s*\(?(auth\.)?uid\(\)\)?::text\)?\)?[\s\(\)]*$'),
-    ('storage', 'objects', 'Sellers view own KYC documents', 'SELECT', 'authenticated', 'PERMISSIVE',
+    ('storage', 'objects', 'Sellers view own KYC documents', 'SELECT', 'authenticated', 'PERMISSIVE', 
      '^[\s\(\)]*\(?\(?bucket_id\s*=\s*''seller-kyc-documents''(::text)?\)?\s*and\s*\(?\(?\(?storage\.foldername\(name\)\)?\[1\]\s*=\s*\(?(auth\.)?uid\(\)\)?::text\)?\)?[\s\(\)]*$', NULL),
-    ('storage', 'objects', 'Sellers update own KYC documents', 'UPDATE', 'authenticated', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?bucket_id\s*=\s*''seller-kyc-documents''(::text)?\)?\s*and\s*\(?\(?\(?storage\.foldername\(name\)\)?\[1\]\s*=\s*\(?(auth\.)?uid\(\)\)?::text\)?\)?(\s*and\s*\(?not\s*\(?exists\s*\(.*seller_shops.*owner_id\s*=\s*(auth\.)?uid\(\).*approval_status\s*=\s*''approved''.*\)[\s\(\)]*)?[\s\(\)]*$',
-     '^[\s\(\)]*\(?\(?bucket_id\s*=\s*''seller-kyc-documents''(::text)?\)?\s*and\s*\(?\(?\(?storage\.foldername\(name\)\)?\[1\]\s*=\s*\(?(auth\.)?uid\(\)\)?::text\)?\)?(\s*and\s*\(?not\s*\(?exists\s*\(.*seller_shops.*owner_id\s*=\s*(auth\.)?uid\(\).*approval_status\s*=\s*''approved''.*\)[\s\(\)]*)?[\s\(\)]*$'),
-    ('storage', 'objects', 'Sellers delete own KYC documents', 'DELETE', 'authenticated', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?bucket_id\s*=\s*''seller-kyc-documents''(::text)?\)?\s*and\s*\(?\(?\(?storage\.foldername\(name\)\)?\[1\]\s*=\s*\(?(auth\.)?uid\(\)\)?::text\)?\)?(\s*and\s*\(?not\s*\(?exists\s*\(.*seller_shops.*owner_id\s*=\s*(auth\.)?uid\(\).*approval_status\s*=\s*''approved''.*\)[\s\(\)]*)?[\s\(\)]*$', NULL),
-    ('storage', 'objects', 'Admins manage all KYC documents', 'ALL', 'authenticated', 'PERMISSIVE',
-     '^[\s\(\)]*\(?\(?bucket_id\s*=\s*''seller-kyc-documents''(::text)?\)?\s*and\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$',
-     '^[\s\(\)]*\(?\(?bucket_id\s*=\s*''seller-kyc-documents''(::text)?\)?\s*and\s*\(?(public\.)?is_sarvex_admin\(\)\)?\)?[\s\(\)]*$');
-
-  -- Explicitly retire only the exact, catalog-verified legacy policies found on the
-  -- existing SARVEX starter schema. Any same-named policy with a different definition
-  -- is NOT dropped; it remains for the strict verifier below to reject.
-  CREATE TEMP TABLE IF NOT EXISTS sarvex_legacy_policy_specs (
-    tablename text NOT NULL,
-    policyname text NOT NULL,
-    cmd text NOT NULL,
-    roles text[] NOT NULL,
-    qual text,
-    with_check text
-  ) ON COMMIT DROP;
-
-  INSERT INTO sarvex_legacy_policy_specs (tablename, policyname, cmd, roles, qual, with_check)
-  VALUES
-    ('cart_items', 'cart_items_create_policy', 'INSERT', ARRAY['public'], NULL, '(( SELECT auth.uid() AS uid) IS NOT NULL)'),
-    ('cart_items', 'cart_items_delete_policy', 'DELETE', ARRAY['public'], '(owner_id = ( SELECT auth.uid() AS uid))', NULL),
-    ('cart_items', 'cart_items_read_policy', 'SELECT', ARRAY['public'], '(owner_id = ( SELECT auth.uid() AS uid))', NULL),
-    ('cart_items', 'cart_items_update_policy', 'UPDATE', ARRAY['public'], '(owner_id = ( SELECT auth.uid() AS uid))', '(owner_id = ( SELECT auth.uid() AS uid))'),
-    ('customer_profiles', 'customer_profiles_create_policy', 'INSERT', ARRAY['public'], NULL, '(( SELECT auth.uid() AS uid) IS NOT NULL)'),
-    ('customer_profiles', 'customer_profiles_delete_policy', 'DELETE', ARRAY['public'], '(owner_id = ( SELECT auth.uid() AS uid))', NULL),
-    ('customer_profiles', 'customer_profiles_read_policy', 'SELECT', ARRAY['public'], '(owner_id = ( SELECT auth.uid() AS uid))', NULL),
-    ('customer_profiles', 'customer_profiles_update_policy', 'UPDATE', ARRAY['public'], '(owner_id = ( SELECT auth.uid() AS uid))', '(owner_id = ( SELECT auth.uid() AS uid))'),
-    ('products', 'products_create_policy', 'INSERT', ARRAY['public'], NULL, '(( SELECT auth.uid() AS uid) IS NOT NULL)'),
-    ('products', 'products_delete_policy', 'DELETE', ARRAY['public'], '(( SELECT auth.uid() AS uid) IS NOT NULL)', NULL),
-    ('products', 'products_read_policy', 'SELECT', ARRAY['public'], '(( SELECT auth.uid() AS uid) IS NOT NULL)', NULL),
-    ('products', 'products_update_policy', 'UPDATE', ARRAY['public'], '(( SELECT auth.uid() AS uid) IS NOT NULL)', '(( SELECT auth.uid() AS uid) IS NOT NULL)'),
-    ('seller_shops', 'seller_shops_create_policy', 'INSERT', ARRAY['public'], NULL, '(( SELECT auth.uid() AS uid) IS NOT NULL)'),
-    ('seller_shops', 'seller_shops_delete_policy', 'DELETE', ARRAY['public'], '(owner_id = ( SELECT auth.uid() AS uid))', NULL),
-    ('seller_shops', 'seller_shops_read_policy', 'SELECT', ARRAY['public'], '(owner_id = ( SELECT auth.uid() AS uid))', NULL),
-    ('seller_shops', 'seller_shops_update_policy', 'UPDATE', ARRAY['public'], '(owner_id = ( SELECT auth.uid() AS uid))', '(owner_id = ( SELECT auth.uid() AS uid))');
-
-  FOR pol IN
-    SELECT p.schemaname, p.tablename, p.policyname
-    FROM pg_policies p
-    JOIN sarvex_legacy_policy_specs s
-      ON s.tablename = p.tablename
-     AND s.policyname = p.policyname
-     AND s.cmd = p.cmd
-     AND s.roles = p.roles::text[]
-     AND s.qual IS NOT DISTINCT FROM p.qual
-     AND s.with_check IS NOT DISTINCT FROM p.with_check
-    WHERE p.schemaname = 'public'
-  LOOP
-    EXECUTE format('DROP POLICY %I ON %I.%I', pol.policyname, pol.schemaname, pol.tablename);
-    RAISE NOTICE 'Removed exact insecure legacy policy "%" on %.%', pol.policyname, pol.schemaname, pol.tablename;
-  END LOOP;
+    ('storage', 'objects', 'Sellers update own KYC documents', 'UPDATE', 'authenticated', 'PERMISSIVE', 
+     '^[\s\(\)]*\(?\(?bucket_id\s*=\s*''seller-kyc-documents''(::text)?\)?\s*and\s*\(?\(?\(?storage\.foldername\(name\)\)?\[1\]\s*=\s*\(?(auth\.)?uid\(\)\)?::text\)?\)?\s*and\s*\(?\s*not\s*\(?\s*exists\s*\(\s*select\s+1\s+from\s+(public\.)?seller_shops(\s+[a-z_][a-z0-9_]*)?\s+where\s+\(?(\(?([a-z_][a-z0-9_]*\.)?owner_id\s*=\s*\(?(auth\.)?uid\(\)\)?\)?\s*and\s*\(?([a-z_][a-z0-9_]*\.)?approval_status\s*=\s*''approved''(::text)?\)?|\(?([a-z_][a-z0-9_]*\.)?approval_status\s*=\s*''approved''(::text)?\)?\s*and\s*\(?([a-z_][a-z0-9_]*\.)?owner_id\s*=\s*\(?(auth\.)?uid\(\)\)?\)?)\)?\s*\)\s*\)?\)?[\s\(\)]*$', 
+     '^[\s\(\)]*\(?\(?bucket_id\s*=\s*''seller-kyc-documents''(::text)?\)?\s*and\s*\(?\(?\(?storage\.foldername\(name\)\)?\[1\]\s*=\s*\(?(auth\.)?uid\(\)\)?::text\)?\)?\s*and\s*\(?\s*not\s*\(?\s*exists\s*\(\s*select\s+1\s+from\s+(public\.)?seller_shops(\s+[a-z_][a-z0-9_]*)?\s+where\s+\(?(\(?([a-z_][a-z0-9_]*\.)?owner_id\s*=\s*\(?(auth\.)?uid\(\)\)?\)?\s*and\s*\(?([a-z_][a-z0-9_]*\.)?approval_status\s*=\s*''approved''(::text)?\)?|\(?([a-z_][a-z0-9_]*\.)?approval_status\s*=\s*''approved''(::text)?\)?\s*and\s*\(?([a-z_][a-z0-9_]*\.)?owner_id\s*=\s*\(?(auth\.)?uid\(\)\)?\)?)\)?\s*\)\s*\)?\)?[\s\(\)]*$'),
+    ('storage', 'objects', 'Sellers delete own KYC documents', 'DELETE', 'authenticated', 'PERMISSIVE', 
+     '^[\s\(\)]*\(?\(?bucket_id\s*=\s*''seller-kyc-documents''(::text)?\)?\s*and\s*\(?\(?\(?storage\.foldername\(name\)\)?\[1\]\s*=\s*\(?(auth\.)?uid\(\)\)?::text\)?\)?\s*and\s*\(?\s*not\s*\(?\s*exists\s*\(\s*select\s+1\s+from\s+(public\.)?seller_shops(\s+[a-z_][a-z0-9_]*)?\s+where\s+\(?(\(?([a-z_][a-z0-9_]*\.)?owner_id\s*=\s*\(?(auth\.)?uid\(\)\)?\)?\s*and\s*\(?([a-z_][a-z0-9_]*\.)?approval_status\s*=\s*''approved''(::text)?\)?|\(?([a-z_][a-z0-9_]*\.)?approval_status\s*=\s*''approved''(::text)?\)?\s*and\s*\(?([a-z_][a-z0-9_]*\.)?owner_id\s*=\s*\(?(auth\.)?uid\(\)\)?\)?)\)?\s*\)\s*\)?\)?[\s\(\)]*$', NULL),
+    ('storage', 'objects', 'Admins manage all KYC documents', 'ALL', 'authenticated', 'PERMISSIVE', 
+     '^[\s\(\)]*\(?\s*bucket_id\s*=\s*''seller-kyc-documents''(?:::text)?\s*\)?\s*and\s*' || v_admin || '[\s\(\)]*$', 
+     '^[\s\(\)]*\(?\s*bucket_id\s*=\s*''seller-kyc-documents''(?:::text)?\s*\)?\s*and\s*' || v_admin || '[\s\(\)]*$');
 
   -- Scan existing policies on SARVEX tables and compare against approved catalog
   FOR pol IN (
     SELECT schemaname, tablename, policyname, permissive, cmd, roles, qual, with_check
-    FROM pg_policies
+    FROM pg_policies 
     WHERE (
-      schemaname = 'public'
+      schemaname = 'public' 
       AND tablename IN (
-        'customer_profiles',
-        'seller_shops',
-        'products',
-        'cart_items',
-        'orders',
-        'order_items',
+        'customer_profiles', 
+        'seller_shops', 
+        'products', 
+        'cart_items', 
+        'orders', 
+        'order_items', 
         'order_idempotency_keys',
-        'reviews',
-        'wishlist_items',
+        'reviews', 
+        'wishlist_items', 
         'categories',
         'sarvex_admin_allowlist',
-        'review_helpful_votes'
+        'review_helpful_votes',
+        'customer_addresses',
+        'banners',
+        'seller_payouts',
+        'admin_audit_logs'
       )
     ) OR (
       schemaname = 'storage'
@@ -280,17 +372,6 @@ BEGIN
         AND s.cmd = pol.cmd
         AND s.permissive = pol.permissive
         AND pol.roles::text[] = ARRAY[s.target_role]
-        -- The KYC update policy must always prevent edits after seller approval.
-        -- Require the ownership and approved-status exclusion in BOTH USING and WITH CHECK.
-        AND (
-          pol.policyname <> 'Sellers update own KYC documents'
-          OR (
-            pol.qual IS NOT NULL
-            AND pol.qual ~* 'not.*exists.*seller_shops.*owner_id\s*=\s*(auth\.)?uid\(\).*approval_status\s*=\s*''approved'''
-            AND pol.with_check IS NOT NULL
-            AND pol.with_check ~* 'not.*exists.*seller_shops.*owner_id\s*=\s*(auth\.)?uid\(\).*approval_status\s*=\s*''approved'''
-          )
-        )
         AND (
           (s.qual_pattern IS NULL AND pol.qual IS NULL) OR
           (s.qual_pattern IS NOT NULL AND pol.qual IS NOT NULL AND pol.qual ~* s.qual_pattern)
@@ -302,13 +383,19 @@ BEGIN
     ) INTO v_is_approved;
 
     IF v_is_approved THEN
-      -- Exact approved managed SARVEX policy: drop cleanly so Section 15 can idempotently recreate latest definition
-      EXECUTE format('DROP POLICY IF EXISTS %I ON %I.%I', pol.policyname, pol.schemaname, pol.tablename);
-      RAISE NOTICE 'Verified and dropped approved managed policy "%" on %.% for refresh', pol.policyname, pol.schemaname, pol.tablename;
+      IF pol.schemaname = 'storage' AND pol.tablename = 'objects' AND NOT v_can_manage_storage THEN
+        -- Hosted Supabase: storage.objects is owned by supabase_storage_admin; preserve verified approved storage policy without failing on DROP POLICY
+        RAISE NOTICE 'Verified approved storage policy "%" on storage.objects; preserving in place (owned by %, current_user=%).',
+          pol.policyname, COALESCE(v_storage_owner, 'unknown'), current_user;
+      ELSE
+        -- Exact approved managed SARVEX policy: drop cleanly so Section 15/16 can idempotently recreate latest definition
+        EXECUTE format('DROP POLICY IF EXISTS %I ON %I.%I', pol.policyname, pol.schemaname, pol.tablename);
+        RAISE NOTICE 'Verified and dropped approved managed policy "%" on %.% for refresh', pol.policyname, pol.schemaname, pol.tablename;
+      END IF;
     ELSE
       -- Unknown, generic legacy (e.g. "Public Access", "Allow all"), or mismatched permissive policy: FAIL CLOSED
-      RAISE EXCEPTION 'SARVEX SECURITY VIOLATION: Unrecognized or mismatched PERMISSIVE policy "%" (cmd: %, roles: %, qual: %, with_check: %) on table "%.%". Aborting migration to prevent RLS bypass. Remove or convert to RESTRICTIVE before running migration.',
-        pol.policyname, pol.cmd, pol.roles, pol.qual, pol.with_check, pol.schemaname, pol.tablename
+      RAISE EXCEPTION 'SARVEX SECURITY VIOLATION: Unrecognized or mismatched PERMISSIVE policy "%" (cmd: %, roles: %, qual: %, with_check: %) on table "%.%". Aborting migration to prevent RLS bypass. Remove or convert to RESTRICTIVE before running migration.', 
+        pol.policyname, pol.cmd, pol.roles, pol.qual, pol.with_check, pol.schemaname, pol.tablename 
         USING ERRCODE = '42501';
     END IF;
   END LOOP;
@@ -332,7 +419,7 @@ CREATE TABLE IF NOT EXISTS public.customer_profiles (
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
-ALTER TABLE IF EXISTS public.customer_profiles
+ALTER TABLE IF EXISTS public.customer_profiles 
   ALTER COLUMN id SET DEFAULT gen_random_uuid(),
   ALTER COLUMN account_role SET DEFAULT 'customer',
   ADD COLUMN IF NOT EXISTS phone TEXT,
@@ -342,48 +429,6 @@ ALTER TABLE IF EXISTS public.customer_profiles
   ADD COLUMN IF NOT EXISTS pincode TEXT,
   ADD COLUMN IF NOT EXISTS address TEXT,
   ADD COLUMN IF NOT EXISTS avatar_url TEXT;
-
--- Secure Auth signup provisioning: every new Auth user receives a customer-only profile.
--- The role is never copied from user metadata; account_role always uses the DB default.
-CREATE OR REPLACE FUNCTION public.handle_new_sarvex_user()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = pg_catalog, public, pg_temp
-AS $$
-BEGIN
-  INSERT INTO public.customer_profiles (owner_id, display_name, email, phone, account_role)
-  VALUES (
-    NEW.id,
-    COALESCE(
-      NULLIF(trim(NEW.raw_user_meta_data ->> 'full_name'), ''),
-      NULLIF(trim(NEW.raw_user_meta_data ->> 'name'), '')
-    ),
-    NEW.email,
-    NULLIF(trim(NEW.raw_user_meta_data ->> 'phone'), ''),
-    'customer'
-  )
-  ON CONFLICT (owner_id) DO NOTHING;
-
-  RETURN NEW;
-END;
-$$;
-ALTER FUNCTION public.handle_new_sarvex_user() OWNER TO postgres;
-REVOKE ALL ON FUNCTION public.handle_new_sarvex_user() FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.handle_new_sarvex_user() TO service_role;
-
-DO $$
-BEGIN
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'supabase_auth_admin') THEN
-    EXECUTE 'GRANT EXECUTE ON FUNCTION public.handle_new_sarvex_user() TO supabase_auth_admin';
-  END IF;
-END
-$$;
-DROP TRIGGER IF EXISTS on_auth_user_created_sarvex ON auth.users;
-CREATE TRIGGER on_auth_user_created_sarvex
-  AFTER INSERT ON auth.users
-  FOR EACH ROW
-  EXECUTE FUNCTION public.handle_new_sarvex_user();
 
 -- Idempotent Catalog-Verified Hardening of UNIQUE (owner_id) on customer_profiles
 DO $$
@@ -461,6 +506,51 @@ BEGIN
     RAISE NOTICE 'Added constraint customer_profiles_owner_id_key successfully';
 END $$;
 
+-- Secure Auth signup provisioning: every new Auth user receives a customer-only profile.
+-- Supports email-confirmation flows without an active client session and never overwrites existing admin/seller roles.
+CREATE OR REPLACE FUNCTION public.handle_new_sarvex_user()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+BEGIN
+  INSERT INTO public.customer_profiles (owner_id, display_name, email, phone, account_role)
+  VALUES (
+    NEW.id,
+    COALESCE(
+      NULLIF(trim(NEW.raw_user_meta_data ->> 'display_name'), ''),
+      NULLIF(trim(NEW.raw_user_meta_data ->> 'full_name'), ''),
+      NULLIF(trim(NEW.raw_user_meta_data ->> 'name'), ''),
+      NULLIF(split_part(COALESCE(NEW.email, ''), '@', 1), '')
+    ),
+    NEW.email,
+    NULLIF(trim(NEW.raw_user_meta_data ->> 'phone'), ''),
+    'customer'
+  )
+  ON CONFLICT (owner_id) DO NOTHING;
+
+  RETURN NEW;
+END;
+$$;
+
+ALTER FUNCTION public.handle_new_sarvex_user() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.handle_new_sarvex_user() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.handle_new_sarvex_user() TO service_role;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'supabase_auth_admin') THEN
+    EXECUTE 'GRANT EXECUTE ON FUNCTION public.handle_new_sarvex_user() TO supabase_auth_admin';
+  END IF;
+END $$;
+
+DROP TRIGGER IF EXISTS on_auth_user_created_sarvex ON auth.users;
+CREATE TRIGGER on_auth_user_created_sarvex
+  AFTER INSERT ON auth.users
+  FOR EACH ROW
+  EXECUTE FUNCTION public.handle_new_sarvex_user();
+
 -- ============================================================================
 -- 4. ENHANCE EXISTING: seller_shops
 -- ============================================================================
@@ -468,7 +558,7 @@ CREATE TABLE IF NOT EXISTS public.seller_shops (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   owner_id UUID NOT NULL,
   shop_name TEXT NOT NULL,
-  approval_status TEXT DEFAULT 'pending' CHECK (approval_status IN ('pending', 'approved', 'rejected')),
+  approval_status TEXT DEFAULT 'pending' CHECK (approval_status IN ('pending', 'approved', 'rejected', 'suspended')),
   owner_name TEXT,
   phone TEXT,
   email TEXT,
@@ -479,12 +569,14 @@ CREATE TABLE IF NOT EXISTS public.seller_shops (
   upi_id TEXT,
   bank_account TEXT,
   ifsc_code TEXT,
+  kyc_document_path TEXT,
   commission_rate NUMERIC DEFAULT 10.0 CHECK (commission_rate >= 0 AND commission_rate <= 100),
   rating NUMERIC DEFAULT 0.0 CHECK (rating >= 0 AND rating <= 5),
-  created_at TIMESTAMPTZ DEFAULT NOW()
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
-ALTER TABLE IF EXISTS public.seller_shops
+ALTER TABLE IF EXISTS public.seller_shops 
   ALTER COLUMN id SET DEFAULT gen_random_uuid(),
   ALTER COLUMN approval_status SET DEFAULT 'pending',
   ADD COLUMN IF NOT EXISTS owner_name TEXT,
@@ -497,12 +589,96 @@ ALTER TABLE IF EXISTS public.seller_shops
   ADD COLUMN IF NOT EXISTS upi_id TEXT,
   ADD COLUMN IF NOT EXISTS bank_account TEXT,
   ADD COLUMN IF NOT EXISTS ifsc_code TEXT,
+  ADD COLUMN IF NOT EXISTS kyc_document_path TEXT,
   ADD COLUMN IF NOT EXISTS commission_rate NUMERIC DEFAULT 10.0,
-  ADD COLUMN IF NOT EXISTS rating NUMERIC DEFAULT 0.0 CHECK (rating >= 0 AND rating <= 5);
+  ADD COLUMN IF NOT EXISTS rating NUMERIC DEFAULT 0.0 CHECK (rating >= 0 AND rating <= 5),
+  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
 
-ALTER TABLE IF EXISTS public.seller_shops
+ALTER TABLE IF EXISTS public.seller_shops 
   ALTER COLUMN commission_rate SET DEFAULT 10.0,
   ALTER COLUMN rating SET DEFAULT 0.0;
+
+-- Idempotent Catalog-Verified Hardening of seller_shops_approval_status_check ('pending', 'approved', 'rejected', 'suspended')
+DO $$
+DECLARE
+    v_attnum smallint;
+    v_r record;
+    v_extracted_vals text[];
+    v_target_vals text[] := ARRAY['approved', 'pending', 'rejected', 'suspended'];
+    v_legacy_vals text[] := ARRAY['approved', 'pending', 'rejected'];
+    v_has_logical_operators boolean;
+    v_exact_match_count int := 0;
+    v_unrecognized_count int := 0;
+    v_unrecognized_details text := '';
+BEGIN
+    SELECT attnum INTO v_attnum
+    FROM pg_attribute
+    WHERE attrelid = 'public.seller_shops'::regclass
+      AND attname = 'approval_status'
+      AND NOT attisdropped;
+
+    IF v_attnum IS NULL THEN
+        RAISE EXCEPTION 'Column approval_status missing on public.seller_shops';
+    END IF;
+
+    FOR v_r IN
+        SELECT c.oid, c.conname, pg_get_constraintdef(c.oid) AS cdef
+        FROM pg_constraint c
+        WHERE c.conrelid = 'public.seller_shops'::regclass
+          AND c.contype = 'c'
+          AND c.conkey = ARRAY[v_attnum]
+    LOOP
+        v_has_logical_operators := (
+            v_r.cdef ~* '\m(AND|OR|NOT|IS\s+NULL|IS\s+NOT\s+NULL|CASE|WHEN|THEN|ELSE|LIKE|ILIKE|BETWEEN)\M'
+            OR v_r.cdef ~ '(!=|<>|[><])'
+        );
+
+        IF v_has_logical_operators THEN
+            v_unrecognized_count := v_unrecognized_count + 1;
+            v_unrecognized_details := v_unrecognized_details || format('%I: contains operators in "%s"; ', v_r.conname, v_r.cdef);
+            CONTINUE;
+        END IF;
+
+        SELECT array_agg(DISTINCT val ORDER BY val) INTO v_extracted_vals
+        FROM (
+            SELECT (regexp_matches(v_r.cdef, '''([^'']+)''', 'g'))[1] AS val
+        ) s;
+
+        IF v_extracted_vals = v_target_vals THEN
+            v_exact_match_count := v_exact_match_count + 1;
+        ELSIF v_extracted_vals = v_legacy_vals THEN
+            EXECUTE format('ALTER TABLE public.seller_shops DROP CONSTRAINT %I', v_r.conname);
+            RAISE NOTICE 'Dropped legacy 3-value seller_shops approval_status constraint: %', v_r.conname;
+        ELSE
+            v_unrecognized_count := v_unrecognized_count + 1;
+            v_unrecognized_details := v_unrecognized_details || format('%I: unexpected values %s; ', v_r.conname, v_extracted_vals::text);
+        END IF;
+    END LOOP;
+
+    IF v_unrecognized_count > 0 THEN
+        RAISE EXCEPTION 'Aborting migration: Found % unrecognized check constraint(s) on seller_shops.approval_status: %',
+            v_unrecognized_count, v_unrecognized_details;
+    END IF;
+
+    IF v_exact_match_count = 0 THEN
+        IF EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'public.seller_shops'::regclass
+              AND conname = 'seller_shops_approval_status_check'
+        ) THEN
+            RAISE EXCEPTION 'Constraint name collision: seller_shops_approval_status_check already exists with mismatched definition.';
+        END IF;
+
+        ALTER TABLE public.seller_shops
+            ADD CONSTRAINT seller_shops_approval_status_check
+            CHECK (approval_status IN ('pending', 'approved', 'rejected', 'suspended'));
+        RAISE NOTICE 'Added seller_shops_approval_status_check (4 values) successfully';
+    ELSIF v_exact_match_count = 1 THEN
+        RAISE NOTICE 'Exact 4-value seller_shops.approval_status constraint already present. Retained.';
+    ELSE
+        RAISE EXCEPTION 'Detected % duplicate exact constraints on seller_shops.approval_status.', v_exact_match_count;
+    END IF;
+END $$;
 
 -- Idempotent Catalog-Verified Hardening of seller_shops_commission_rate_check (commission_rate >= 0 AND commission_rate <= 100)
 DO $$
@@ -560,7 +736,7 @@ CREATE TABLE IF NOT EXISTS public.products (
   CONSTRAINT products_mrp_check CHECK (mrp IS NULL OR mrp >= price_inr)
 );
 
-ALTER TABLE IF EXISTS public.products
+ALTER TABLE IF EXISTS public.products 
   ALTER COLUMN id SET DEFAULT gen_random_uuid(),
   ADD COLUMN IF NOT EXISTS mrp NUMERIC,
   ADD COLUMN IF NOT EXISTS discount_percent NUMERIC DEFAULT 0,
@@ -568,7 +744,7 @@ ALTER TABLE IF EXISTS public.products
   ADD COLUMN IF NOT EXISTS badge TEXT DEFAULT NULL,
   ADD COLUMN IF NOT EXISTS rating_count INTEGER DEFAULT 0 CHECK (rating_count >= 0);
 
-ALTER TABLE IF EXISTS public.products
+ALTER TABLE IF EXISTS public.products 
   ALTER COLUMN rating SET DEFAULT 0.0,
   ALTER COLUMN rating_count SET DEFAULT 0,
   ALTER COLUMN badge SET DEFAULT NULL;
@@ -595,11 +771,13 @@ BEGIN
         -- Verify expression equivalence to: CHECK (mrp IS NULL OR mrp >= price_inr)
         IF v_norm_cdef IN (
             'check mrp is null or mrp >= price_inr',
-            'check mrp is null or mrp >= price_inr::numeric',
             'check mrp >= price_inr or mrp is null',
-            'check mrp >= price_inr::numeric or mrp is null',
             'check mrp is null or price_inr <= mrp',
-            'check price_inr <= mrp or mrp is null'
+            'check price_inr <= mrp or mrp is null',
+            'check mrp is null or mrp >= price_inr::numeric',
+            'check mrp >= price_inr::numeric or mrp is null',
+            'check mrp is null or price_inr::numeric <= mrp',
+            'check price_inr::numeric <= mrp or mrp is null'
         ) THEN
             RAISE NOTICE 'Constraint products_mrp_check already exists on public.products with verified catalog definition: %', v_cdef;
             RETURN;
@@ -621,11 +799,13 @@ BEGIN
         v_norm_cdef := trim(regexp_replace(regexp_replace(lower(v_con_rec.cdef), '[()]', '', 'g'), '\s+', ' ', 'g'));
         IF v_norm_cdef IN (
             'check mrp is null or mrp >= price_inr',
-            'check mrp is null or mrp >= price_inr::numeric',
             'check mrp >= price_inr or mrp is null',
-            'check mrp >= price_inr::numeric or mrp is null',
             'check mrp is null or price_inr <= mrp',
-            'check price_inr <= mrp or mrp is null'
+            'check price_inr <= mrp or mrp is null',
+            'check mrp is null or mrp >= price_inr::numeric',
+            'check mrp >= price_inr::numeric or mrp is null',
+            'check mrp is null or price_inr::numeric <= mrp',
+            'check price_inr::numeric <= mrp or mrp is null'
         ) THEN
             RAISE NOTICE 'An equivalent constraint % already exists on public.products with verified catalog definition: %', v_con_rec.conname, v_con_rec.cdef;
             RETURN;
@@ -694,7 +874,7 @@ CREATE TABLE IF NOT EXISTS public.cart_items (
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
-ALTER TABLE IF EXISTS public.cart_items
+ALTER TABLE IF EXISTS public.cart_items 
   ALTER COLUMN id SET DEFAULT gen_random_uuid();
 
 -- Idempotent Catalog-Verified Hardening of UNIQUE (owner_id, product_id) on cart_items
@@ -783,8 +963,6 @@ BEGIN
     RAISE NOTICE 'Added constraint cart_items_owner_product_key successfully';
 END $$;
 
-CREATE INDEX IF NOT EXISTS cart_items_owner_id_idx ON public.cart_items(owner_id);
-
 -- ============================================================================
 -- 7. CREATE NEW MARKETPLACE TABLES
 -- ============================================================================
@@ -824,7 +1002,7 @@ ALTER TABLE IF EXISTS public.order_idempotency_keys
   ADD COLUMN IF NOT EXISTS request_hash TEXT DEFAULT '';
 
 -- Idempotent schema evolution & safe backfill for public.orders on existing databases
-ALTER TABLE IF EXISTS public.orders
+ALTER TABLE IF EXISTS public.orders 
   ALTER COLUMN id SET DEFAULT gen_random_uuid(),
   ADD COLUMN IF NOT EXISTS customer_email TEXT,
   ADD COLUMN IF NOT EXISTS payment_method TEXT DEFAULT 'cod',
@@ -834,9 +1012,9 @@ ALTER TABLE IF EXISTS public.orders
 DO $$
 BEGIN
   IF NOT EXISTS (
-    SELECT 1 FROM pg_attribute
-    WHERE attrelid = 'public.orders'::regclass
-      AND attname = 'order_code'
+    SELECT 1 FROM pg_attribute 
+    WHERE attrelid = 'public.orders'::regclass 
+      AND attname = 'order_code' 
       AND NOT attisdropped
   ) THEN
     ALTER TABLE public.orders ADD COLUMN order_code TEXT;
@@ -1267,6 +1445,163 @@ BEGIN
     RAISE NOTICE 'Added constraint sarvex_admin_allowlist_user_id_key successfully';
 END $$;
 
+-- Idempotent Catalog-Verified Hardening of UNIQUE (lower(trim(email))) on sarvex_admin_allowlist
+DO $$
+DECLARE
+    v_relid oid;
+    v_attnum smallint;
+    v_email_collation oid;
+    v_existing_idx_name text;
+    v_dup_email_groups bigint;
+BEGIN
+    v_relid := pg_catalog.to_regclass('public.sarvex_admin_allowlist');
+    IF v_relid IS NULL THEN
+        RAISE EXCEPTION 'Table public.sarvex_admin_allowlist does not exist';
+    END IF;
+
+    SELECT attnum, attcollation INTO v_attnum, v_email_collation
+    FROM pg_catalog.pg_attribute
+    WHERE attrelid = v_relid
+      AND attname = 'email'
+      AND NOT attisdropped;
+
+    IF v_attnum IS NULL THEN
+        RAISE EXCEPTION 'Column email missing on public.sarvex_admin_allowlist';
+    END IF;
+
+    -- 1. Check for ANY existing valid, ready, unique, non-partial B-tree index covering (lower(trim(email)))
+    -- with matching email collation and built-in default pg_catalog.text_ops operator class
+    SELECT c.relname INTO v_existing_idx_name
+    FROM pg_catalog.pg_index i
+    JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+    JOIN pg_catalog.pg_am am ON am.oid = c.relam
+    JOIN pg_catalog.pg_opclass opc ON opc.oid = i.indclass[0]
+    WHERE i.indrelid = v_relid
+      AND am.amname = 'btree'
+      AND i.indisunique = true
+      AND i.indisvalid = true
+      AND i.indisready = true
+      AND i.indpred IS NULL
+      AND i.indexprs IS NOT NULL
+      AND i.indnatts = 1
+      AND i.indnkeyatts = 1
+      AND i.indkey[0] = 0
+      AND v_email_collation <> 0
+      AND i.indcollation[0] = v_email_collation
+      AND opc.opcmethod = am.oid
+      AND opc.opcnamespace = 'pg_catalog'::regnamespace
+      AND opc.opcname = 'text_ops'
+      AND opc.opcintype = 'pg_catalog.text'::regtype
+      AND opc.opcdefault = true
+      AND regexp_replace(
+            lower(pg_catalog.pg_get_expr(i.indexprs, i.indrelid)),
+            '\y(pg_catalog|public)\.',
+            '',
+            'g'
+          ) ~ '^\(*lower\(\s*b?trim\(\s*email\s*\)\s*\)\)*$'
+    LIMIT 1;
+
+    IF v_existing_idx_name IS NOT NULL THEN
+        RAISE NOTICE 'Valid unique normalized email index % already covers sarvex_admin_allowlist(lower(trim(email)))', v_existing_idx_name;
+        RETURN;
+    END IF;
+
+    -- 2. Pre-check duplicate non-NULL normalized emails (STRICT ZERO DATA LOSS; no silent mutation/deletion)
+    SELECT count(*) INTO v_dup_email_groups
+    FROM (
+        SELECT lower(trim(email)) AS norm_email
+        FROM public.sarvex_admin_allowlist
+        WHERE email IS NOT NULL
+        GROUP BY lower(trim(email))
+        HAVING count(*) > 1
+    ) dup_emails;
+
+    IF v_dup_email_groups > 0 THEN
+        RAISE EXCEPTION 'Cannot create normalized unique email index on public.sarvex_admin_allowlist: found % duplicate normalized email group(s) via lower(trim(email)). Manual review and remediation required; no existing admin records were modified or deleted.', v_dup_email_groups;
+    END IF;
+
+    -- 3. Guard against object-name collisions in public schema or table constraints
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_class c
+        WHERE c.relname = 'sarvex_admin_allowlist_email_norm_idx'
+          AND c.relnamespace = 'public'::regnamespace
+    ) OR EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_constraint con
+        WHERE con.conrelid = v_relid
+          AND con.conname = 'sarvex_admin_allowlist_email_norm_idx'
+    ) THEN
+        RAISE EXCEPTION 'Identifier sarvex_admin_allowlist_email_norm_idx already exists with a mismatched or invalid definition';
+    END IF;
+
+    -- 4. Create unique normalized email expression index transactionally (no CONCURRENTLY inside BEGIN/COMMIT)
+    CREATE UNIQUE INDEX sarvex_admin_allowlist_email_norm_idx
+        ON public.sarvex_admin_allowlist ((lower(trim(email))));
+
+    RAISE NOTICE 'Created unique normalized email index sarvex_admin_allowlist_email_norm_idx successfully';
+END $$;
+
+-- Customer Delivery Addresses Table (Multiple saved addresses per user)
+CREATE TABLE IF NOT EXISTS public.customer_addresses (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  owner_id UUID NOT NULL,
+  label TEXT NOT NULL DEFAULT 'Home',
+  full_name TEXT NOT NULL,
+  phone TEXT NOT NULL,
+  address_line TEXT NOT NULL,
+  city TEXT NOT NULL,
+  state TEXT NOT NULL,
+  pincode TEXT NOT NULL,
+  is_default BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Marketplace Promotional Banners Table (Admin managed)
+CREATE TABLE IF NOT EXISTS public.banners (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tag TEXT NOT NULL,
+  title TEXT NOT NULL,
+  subtitle TEXT NOT NULL,
+  feature_text TEXT,
+  cta_text TEXT NOT NULL DEFAULT 'Explore',
+  cta_action TEXT NOT NULL DEFAULT 'explore' CHECK (cta_action IN ('explore', 'register_seller', 'category')),
+  cta_category TEXT,
+  theme TEXT NOT NULL DEFAULT 'blue' CHECK (theme IN ('blue', 'orange', 'dark', 'emerald')),
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Seller Payouts Ledger Table
+CREATE TABLE IF NOT EXISTS public.seller_payouts (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  seller_shop_id UUID NOT NULL REFERENCES public.seller_shops(id) ON DELETE CASCADE,
+  gross_amount NUMERIC NOT NULL CHECK (gross_amount >= 0),
+  commission_amount NUMERIC NOT NULL CHECK (commission_amount >= 0),
+  net_payable NUMERIC NOT NULL CHECK (net_payable >= 0),
+  payout_status TEXT NOT NULL DEFAULT 'pending' CHECK (payout_status IN ('pending', 'processing', 'settled', 'failed')),
+  reference_note TEXT,
+  settled_at TIMESTAMPTZ,
+  created_by UUID,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Immutable Admin Audit Logs Table
+CREATE TABLE IF NOT EXISTS public.admin_audit_logs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  actor_id UUID,
+  actor_role TEXT,
+  action TEXT NOT NULL,
+  target_table TEXT NOT NULL,
+  target_id TEXT,
+  details JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
 -- ============================================================================
 -- 8. PERFORMANCE INDEXES
 -- ============================================================================
@@ -1280,6 +1615,10 @@ CREATE INDEX IF NOT EXISTS idx_reviews_product ON public.reviews(product_id);
 CREATE INDEX IF NOT EXISTS idx_reviews_customer ON public.reviews(customer_id);
 CREATE INDEX IF NOT EXISTS idx_review_votes_rev_user ON public.review_helpful_votes(review_id, user_id);
 CREATE INDEX IF NOT EXISTS idx_wishlist_owner ON public.wishlist_items(owner_id);
+CREATE INDEX IF NOT EXISTS idx_customer_addresses_owner ON public.customer_addresses(owner_id);
+CREATE INDEX IF NOT EXISTS idx_banners_active_order ON public.banners(is_active, sort_order);
+CREATE INDEX IF NOT EXISTS idx_seller_payouts_shop ON public.seller_payouts(seller_shop_id);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_created ON public.admin_audit_logs(created_at DESC);
 
 -- ============================================================================
 -- 9. SECURED VIEWS WITH IN-PLACE REPLACEMENT & ZERO-CASCADE DEPENDENCY SAFETY
@@ -1294,18 +1633,22 @@ DECLARE
   v_existing_cols text[];
   v_views_to_check RECORD;
 BEGIN
-  -- Forward stub for is_sarvex_admin to allow view definition/replacement prior to section 10
-  CREATE OR REPLACE FUNCTION public.is_sarvex_admin() RETURNS BOOLEAN LANGUAGE sql AS 'SELECT false;';
+  -- Forward stub for is_sarvex_admin to allow view/helper definition prior to section 10
+  CREATE OR REPLACE FUNCTION public.is_sarvex_admin()
+  RETURNS BOOLEAN
+  LANGUAGE sql
+  SET search_path = pg_catalog, public, pg_temp
+  AS 'SELECT false;';
 
   -- Inspect each managed view to ensure compatible in-place replacement and dependency safety
   FOR v_views_to_check IN (
-    SELECT 'profiles' AS viewname,
+    SELECT 'profiles' AS viewname, 
            ARRAY['id', 'user_id', 'full_name', 'email', 'phone', 'role', 'avatar_url', 'created_at']::text[] AS expected_cols
     UNION ALL
-    SELECT 'sellers' AS viewname,
+    SELECT 'sellers' AS viewname, 
            ARRAY['id', 'user_id', 'store_name', 'owner_name', 'city', 'state', 'pincode', 'status', 'rating', 'created_at']::text[] AS expected_cols
     UNION ALL
-    SELECT 'seller_order_items_view' AS viewname,
+    SELECT 'seller_order_items_view' AS viewname, 
            ARRAY['id', 'order_id', 'product_id', 'seller_id', 'quantity', 'unit_price', 'item_subtotal', 'item_status', 'order_date', 'delivery_address', 'delivery_city', 'delivery_state', 'delivery_pincode', 'delivery_phone', 'delivery_name']::text[] AS expected_cols
   ) LOOP
     SELECT c.oid INTO v_view_oid
@@ -1334,7 +1677,7 @@ BEGIN
       -- If column signatures differ, PostgreSQL CREATE OR REPLACE VIEW cannot replace in-place (42P16)
       IF v_existing_cols IS DISTINCT FROM v_views_to_check.expected_cols THEN
         IF v_dep_count > 0 THEN
-          RAISE EXCEPTION 'Cannot replace view public.%: existing view has incompatible columns (current: %, expected: %) and % dependent object(s) [%] depend on it. Manual migration required to avoid breaking dependencies. DROP CASCADE is strictly prohibited.',
+          RAISE EXCEPTION 'Cannot replace view public.%: existing view has incompatible columns (current: %, expected: %) and % dependent object(s) [%] depend on it. Manual migration required to avoid breaking dependencies. DROP CASCADE is strictly prohibited.', 
             v_views_to_check.viewname, v_existing_cols, v_views_to_check.expected_cols, v_dep_count, v_dep_names
             USING ERRCODE = '2BP01';
         ELSE
@@ -1350,32 +1693,123 @@ BEGIN
   END LOOP;
 END $$;
 
-CREATE OR REPLACE VIEW public.profiles
-WITH (security_invoker = true) AS
-  SELECT id, owner_id AS user_id, display_name AS full_name, email, phone, account_role AS role, avatar_url, created_at
+-- Narrowly scoped SECURITY DEFINER helpers backing security_invoker = true views:
+-- 1) Public approved seller discovery projection (never exposes banking, KYC, phone, email, or unapproved shops)
+CREATE OR REPLACE FUNCTION public.get_approved_seller_profiles()
+RETURNS TABLE (
+  id UUID,
+  user_id UUID,
+  store_name TEXT,
+  owner_name TEXT,
+  city TEXT,
+  state TEXT,
+  pincode TEXT,
+  status TEXT,
+  rating NUMERIC,
+  created_at TIMESTAMPTZ
+)
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+  SELECT
+    s.id,
+    s.owner_id AS user_id,
+    s.shop_name AS store_name,
+    s.owner_name,
+    s.city,
+    s.state,
+    s.pincode,
+    s.approval_status AS status,
+    s.rating,
+    s.created_at
+  FROM public.seller_shops s
+  WHERE s.approval_status = 'approved';
+$$;
+
+ALTER FUNCTION public.get_approved_seller_profiles() OWNER TO postgres;
+
+-- 2) Narrow order delivery header helper for verified sellers or admins (never exposes total_amount, customer_email, or payment_method)
+CREATE OR REPLACE FUNCTION public.get_seller_order_delivery_header(p_order_id UUID)
+RETURNS TABLE (
+  order_id UUID,
+  order_date TIMESTAMPTZ,
+  delivery_address TEXT,
+  delivery_city TEXT,
+  delivery_state TEXT,
+  delivery_pincode TEXT,
+  delivery_phone TEXT,
+  delivery_name TEXT
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+STABLE
+SET search_path = pg_catalog, public, auth, pg_temp
+AS $$
+BEGIN
+  IF p_order_id IS NULL THEN
+    RETURN;
+  END IF;
+
+  IF NOT (
+    (auth.uid() IS NOT NULL AND EXISTS (
+      SELECT 1
+      FROM public.order_items oi
+      JOIN public.seller_shops s ON s.id = oi.seller_shop_id
+      WHERE oi.order_id = p_order_id
+        AND s.owner_id = auth.uid()
+        AND s.approval_status = 'approved'
+    ))
+    OR public.is_sarvex_admin()
+  ) THEN
+    RETURN;
+  END IF;
+
+  RETURN QUERY
+  SELECT
+    o.id AS order_id,
+    o.created_at AS order_date,
+    o.shipping_address AS delivery_address,
+    o.city AS delivery_city,
+    o.state AS delivery_state,
+    o.pincode AS delivery_pincode,
+    o.customer_phone AS delivery_phone,
+    o.customer_name AS delivery_name
+  FROM public.orders o
+  WHERE o.id = p_order_id;
+END;
+$$;
+
+ALTER FUNCTION public.get_seller_order_delivery_header(UUID) OWNER TO postgres;
+
+CREATE OR REPLACE VIEW public.profiles 
+WITH (security_invoker = true) AS 
+  SELECT id, owner_id AS user_id, display_name AS full_name, email, phone, account_role AS role, avatar_url, created_at 
   FROM public.customer_profiles;
 
-CREATE OR REPLACE VIEW public.sellers
-WITH (security_barrier = true, security_invoker = true) AS
-  SELECT
-    id,
-    owner_id AS user_id,
-    shop_name AS store_name,
-    owner_name,
-    city,
-    state,
-    pincode,
-    approval_status AS status,
-    rating,
-    created_at
-  FROM public.seller_shops
-  WHERE approval_status = 'approved';
+ALTER VIEW public.profiles OWNER TO postgres;
+
+CREATE OR REPLACE VIEW public.sellers 
+WITH (security_barrier = true, security_invoker = true) AS 
+  SELECT 
+    id, 
+    user_id, 
+    store_name, 
+    owner_name, 
+    city, 
+    state, 
+    pincode, 
+    status, 
+    rating, 
+    created_at 
+  FROM public.get_approved_seller_profiles();
 
 ALTER VIEW public.sellers OWNER TO postgres;
 
-CREATE OR REPLACE VIEW public.seller_order_items_view
+CREATE OR REPLACE VIEW public.seller_order_items_view 
 WITH (security_barrier = true, security_invoker = true) AS
-  SELECT
+  SELECT 
     oi.id,
     oi.order_id,
     oi.product_id,
@@ -1384,16 +1818,16 @@ WITH (security_barrier = true, security_invoker = true) AS
     oi.price_inr AS unit_price,
     (oi.price_inr * oi.quantity) AS item_subtotal,
     oi.item_status,
-    o.created_at AS order_date,
-    o.shipping_address AS delivery_address,
-    o.city AS delivery_city,
-    o.state AS delivery_state,
-    o.pincode AS delivery_pincode,
-    o.customer_phone AS delivery_phone,
-    o.customer_name AS delivery_name
+    hdr.order_date,
+    hdr.delivery_address,
+    hdr.delivery_city,
+    hdr.delivery_state,
+    hdr.delivery_pincode,
+    hdr.delivery_phone,
+    hdr.delivery_name
   FROM public.order_items oi
-  JOIN public.orders o ON o.id = oi.order_id
   JOIN public.seller_shops s ON s.id = oi.seller_shop_id
+  CROSS JOIN LATERAL public.get_seller_order_delivery_header(oi.order_id) hdr
   WHERE (
     (s.owner_id = auth.uid() AND s.approval_status = 'approved')
     OR public.is_sarvex_admin()
@@ -1415,29 +1849,53 @@ SET search_path = pg_catalog, public, auth, pg_temp
 AS $$
 DECLARE
   v_uid UUID;
+  v_pg_role TEXT;
   v_jwt_role TEXT;
+  v_jwt_claims_raw TEXT;
   v_email TEXT;
   v_confirmed TIMESTAMPTZ;
   v_is_admin BOOLEAN := FALSE;
 BEGIN
-  -- 1. Direct administrative session via psql / CLI (outside HTTP PostgREST context)
-  IF session_user IN ('postgres', 'supabase_admin')
-     AND current_setting('request.jwt.claim.role', true) IS NULL THEN
-    RETURN TRUE;
-  END IF;
+  -- Resolve active PostgreSQL execution role (enforced by engine, cannot be forged via JWT GUCs)
+  v_pg_role := COALESCE(NULLIF(current_setting('role', true), 'none'), session_user::text);
 
-  -- 2. Supabase internal service_role backend operations
+  -- Resolve optional PostgREST JWT role claim without trusting it for privileged roles
   BEGIN
-    v_jwt_role := current_setting('request.jwt.claim.role', true);
+    v_jwt_role := NULLIF(current_setting('request.jwt.claim.role', true), '');
   EXCEPTION WHEN OTHERS THEN
     v_jwt_role := NULL;
   END;
 
-  IF v_jwt_role = 'service_role' THEN
+  IF v_jwt_role IS NULL THEN
+    BEGIN
+      v_jwt_claims_raw := NULLIF(current_setting('request.jwt.claims', true), '');
+      IF v_jwt_claims_raw IS NOT NULL THEN
+        v_jwt_role := NULLIF((v_jwt_claims_raw::jsonb ->> 'role'), '');
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      v_jwt_role := NULL;
+    END;
+  END IF;
+
+  -- 1. Direct administrative session via psql / CLI (outside HTTP PostgREST context)
+  IF session_user IN ('postgres', 'supabase_admin')
+     AND v_pg_role IN ('postgres', 'supabase_admin')
+     AND v_jwt_role IS NULL THEN
     RETURN TRUE;
   END IF;
 
-  -- 3. Authenticated client caller check (fails closed for anonymous callers)
+  -- 2. Supabase internal service_role backend operations (requires verified active DB role)
+  IF v_pg_role = 'service_role'
+     AND (v_jwt_role IS NULL OR v_jwt_role = 'service_role') THEN
+    RETURN TRUE;
+  END IF;
+
+  -- 3. Authenticated client caller check (fails closed for anon, spoofed claims, and stale subjects)
+  IF v_pg_role <> 'authenticated'
+     OR COALESCE(v_jwt_role, '') <> 'authenticated' THEN
+    RETURN FALSE;
+  END IF;
+
   v_uid := auth.uid();
   IF v_uid IS NULL THEN
     RETURN FALSE;
@@ -1447,7 +1905,8 @@ BEGIN
   SELECT email, email_confirmed_at
   INTO v_email, v_confirmed
   FROM auth.users
-  WHERE id = v_uid;
+  WHERE id = v_uid
+    AND deleted_at IS NULL;
 
   IF v_email IS NULL OR v_confirmed IS NULL THEN
     RETURN FALSE;
@@ -1466,6 +1925,8 @@ BEGIN
 END;
 $$;
 
+ALTER FUNCTION public.is_sarvex_admin() OWNER TO postgres;
+
 -- B. claim_sarvex_admin_seat(): Atomic first-claim of allowlist seat with 64-bit advisory locking
 DO $$
 DECLARE
@@ -1478,7 +1939,7 @@ BEGIN
     FROM pg_proc p
     JOIN pg_type t ON t.oid = p.prorettype
     JOIN pg_namespace n ON n.oid = p.pronamespace
-    WHERE n.nspname = 'public'
+    WHERE n.nspname = 'public' 
       AND p.proname = 'claim_sarvex_admin_seat'
       AND p.pronargs = 0;
 
@@ -1547,8 +2008,8 @@ BEGIN
 
     IF v_existing_seat_id IS NOT NULL THEN
         RETURN jsonb_build_object(
-            'success', true,
-            'already_claimed', true,
+            'success', true, 
+            'already_claimed', true, 
             'seat_id', v_existing_seat_id,
             'message', 'Admin seat is already bound to your account.'
         );
@@ -1565,7 +2026,7 @@ BEGIN
 
     IF v_target_seat_id IS NULL THEN
         RETURN jsonb_build_object(
-            'success', false,
+            'success', false, 
             'error', 'No unclaimed admin seat available for this verified email.',
             'code', '42501'
         );
@@ -1580,20 +2041,22 @@ BEGIN
     GET DIAGNOSTICS v_updated_rows = ROW_COUNT;
     IF v_updated_rows != 1 THEN
         RETURN jsonb_build_object(
-            'success', false,
+            'success', false, 
             'error', 'Concurrent modification detected during seat claim',
             'code', '40001'
         );
     END IF;
 
-    -- Synchronize customer profile account_role with confirmed admin status
-    UPDATE public.customer_profiles
-    SET account_role = 'admin'
-    WHERE owner_id = v_caller_uid;
+    -- Synchronize customer profile account_role with confirmed admin status (upsert safely)
+    INSERT INTO public.customer_profiles (owner_id, email, display_name, account_role)
+    VALUES (v_caller_uid, v_norm_email, split_part(v_norm_email, '@', 1), 'admin')
+    ON CONFLICT (owner_id) DO UPDATE
+      SET account_role = 'admin',
+          email = COALESCE(public.customer_profiles.email, EXCLUDED.email);
 
     RETURN jsonb_build_object(
-        'success', true,
-        'already_claimed', false,
+        'success', true, 
+        'already_claimed', false, 
         'seat_id', v_target_seat_id,
         'email', v_norm_email,
         'message', 'Admin seat claimed successfully.'
@@ -1603,40 +2066,56 @@ $$;
 
 ALTER FUNCTION public.claim_sarvex_admin_seat() OWNER TO postgres;
 
--- A3. bootstrap_first_admin(): Atomic bootstrap of the very first platform administrator
+-- A3. bootstrap_first_admin(p_target_email): Atomic bootstrap of the very first platform administrator
 DO $$
 DECLARE
     v_func_oid oid;
-    v_ret_typename text;
+    v_dep_count int;
 BEGIN
-    SELECT p.oid, t.typname
-    INTO v_func_oid, v_ret_typename
+    SELECT p.oid
+    INTO v_func_oid
     FROM pg_proc p
-    JOIN pg_type t ON t.oid = p.prorettype
     JOIN pg_namespace n ON n.oid = p.pronamespace
     WHERE n.nspname = 'public'
       AND p.proname = 'bootstrap_first_admin'
       AND p.pronargs = 0;
 
-    IF v_func_oid IS NOT NULL AND v_ret_typename <> 'jsonb' THEN
+    IF v_func_oid IS NOT NULL THEN
+        SELECT count(*) INTO v_dep_count
+        FROM pg_depend d
+        WHERE d.refobjid = v_func_oid
+          AND d.refclassid = 'pg_proc'::regclass
+          AND d.deptype IN ('n', 'a');
+
+        IF v_dep_count > 0 THEN
+            RAISE EXCEPTION 'Cannot drop legacy bootstrap_first_admin(): % dependent database object(s) depend on this function. Manual migration required.', v_dep_count;
+        END IF;
+
         DROP FUNCTION public.bootstrap_first_admin();
+        RAISE NOTICE 'Dropped legacy zero-argument bootstrap_first_admin() before creating bootstrap_first_admin(TEXT)';
     END IF;
 END $$;
 
-CREATE OR REPLACE FUNCTION public.bootstrap_first_admin()
+CREATE OR REPLACE FUNCTION public.bootstrap_first_admin(p_target_email TEXT)
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, public, auth, pg_temp
 AS $$
 DECLARE
-  v_caller_uid UUID;
-  v_caller_email TEXT;
+  v_jwt_role TEXT;
+  v_norm_email TEXT;
+  v_target_uid UUID;
   v_email_confirmed TIMESTAMPTZ;
+  v_display_name TEXT;
   v_existing_admin_count INTEGER;
 BEGIN
-  -- Security check: Restrict execution strictly to service_role or database superuser
-  IF (session_user NOT IN ('postgres', 'supabase_admin') AND COALESCE(current_setting('request.jwt.claim.role', true), '') != 'service_role') THEN
+  -- Security check: Restrict execution strictly to service_role or direct database admin session
+  v_jwt_role := COALESCE(current_setting('request.jwt.claim.role', true), '');
+  IF NOT (
+    v_jwt_role = 'service_role'
+    OR (session_user IN ('postgres', 'supabase_admin') AND v_jwt_role = '')
+  ) THEN
     RETURN jsonb_build_object(
       'success', false,
       'error', 'Security Exception: bootstrap_first_admin is restricted to service_role or database administrator.',
@@ -1644,20 +2123,31 @@ BEGIN
     );
   END IF;
 
-  v_caller_uid := auth.uid();
-  IF v_caller_uid IS NULL THEN
-    RETURN jsonb_build_object('success', false, 'error', 'Authentication required', 'code', '42501');
+  v_norm_email := lower(trim(COALESCE(p_target_email, '')));
+  IF v_norm_email = '' THEN
+    RETURN jsonb_build_object('success', false, 'error', 'Target administrator email is required', 'code', '22023');
   END IF;
 
-  -- 1. Fetch trusted caller email and confirmed timestamp from auth.users
-  SELECT email, email_confirmed_at
-  INTO v_caller_email, v_email_confirmed
-  FROM auth.users
-  WHERE id = v_caller_uid;
-
-  IF v_caller_email IS NULL THEN
-    RETURN jsonb_build_object('success', false, 'error', 'User record missing in auth.users', 'code', '42501');
-  END IF;
+  -- 1. Fetch single active trusted user record and confirmation status from auth.users
+  BEGIN
+    SELECT
+      id,
+      email_confirmed_at,
+      COALESCE(
+        NULLIF(trim(raw_user_meta_data->>'full_name'), ''),
+        NULLIF(trim(raw_user_meta_data->>'name'), ''),
+        split_part(v_norm_email, '@', 1)
+      )
+    INTO STRICT v_target_uid, v_email_confirmed, v_display_name
+    FROM auth.users
+    WHERE lower(trim(email)) = v_norm_email
+      AND deleted_at IS NULL;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      RETURN jsonb_build_object('success', false, 'error', 'User record missing in auth.users', 'code', '42501');
+    WHEN TOO_MANY_ROWS THEN
+      RETURN jsonb_build_object('success', false, 'error', 'Ambiguous user records found for email in auth.users', 'code', '42501');
+  END;
 
   IF v_email_confirmed IS NULL THEN
     RETURN jsonb_build_object('success', false, 'error', 'Email verification required before bootstrapping administrator', 'code', '42501');
@@ -1679,24 +2169,158 @@ BEGIN
     );
   END IF;
 
-  -- 4. Insert caller into allowlist
+  -- 4. Insert verified target user into allowlist
   INSERT INTO public.sarvex_admin_allowlist (id, user_id, email, created_at)
-  VALUES (gen_random_uuid(), v_caller_uid, lower(trim(v_caller_email)), NOW());
+  VALUES (gen_random_uuid(), v_target_uid, v_norm_email, NOW());
 
-  -- 5. Synchronize customer profile account_role
-  UPDATE public.customer_profiles
-  SET account_role = 'admin'
-  WHERE owner_id = v_caller_uid;
+  -- 5. Upsert customer profile so profile exists immediately with account_role = 'admin'
+  INSERT INTO public.customer_profiles (owner_id, email, display_name, account_role)
+  VALUES (v_target_uid, v_norm_email, v_display_name, 'admin')
+  ON CONFLICT (owner_id) DO UPDATE
+    SET account_role = 'admin',
+        email = COALESCE(public.customer_profiles.email, EXCLUDED.email),
+        display_name = COALESCE(NULLIF(trim(public.customer_profiles.display_name), ''), EXCLUDED.display_name);
 
   RETURN jsonb_build_object(
     'success', true,
     'message', 'Initial platform administrator seat claimed successfully.',
-    'email', lower(trim(v_caller_email))
+    'email', v_norm_email
   );
 END;
 $$;
 
-ALTER FUNCTION public.bootstrap_first_admin() OWNER TO postgres;
+ALTER FUNCTION public.bootstrap_first_admin(TEXT) OWNER TO postgres;
+
+-- A4. bootstrap_first_admin_for_user(p_user_id): Server-only first-admin bootstrap by auth user UUID
+-- Preserves backward compatibility with Edge Function bootstrap-first-admin while enforcing V4 hardening.
+CREATE OR REPLACE FUNCTION public.bootstrap_first_admin_for_user(p_user_id UUID)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, auth, pg_temp
+AS $$
+DECLARE
+  v_jwt_role TEXT;
+  v_target_uid UUID;
+  v_norm_email TEXT;
+  v_email_confirmed TIMESTAMPTZ;
+  v_display_name TEXT;
+  v_existing_seat_id UUID;
+  v_existing_admin_count INTEGER;
+BEGIN
+  -- 1. Security check: Restrict execution strictly to service_role or direct database admin session
+  v_jwt_role := COALESCE(current_setting('request.jwt.claim.role', true), '');
+  IF NOT (
+    v_jwt_role = 'service_role'
+    OR (session_user IN ('postgres', 'supabase_admin') AND v_jwt_role = '')
+  ) THEN
+    RAISE EXCEPTION 'Security Exception: bootstrap_first_admin_for_user is restricted to service_role or database administrator.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  IF p_user_id IS NULL THEN
+    RAISE EXCEPTION 'Target administrator user id is required'
+      USING ERRCODE = '22023';
+  END IF;
+
+  -- 2. Fetch active, non-deleted, verified target user record from auth.users
+  BEGIN
+    SELECT
+      id,
+      lower(trim(COALESCE(email, ''))),
+      email_confirmed_at,
+      COALESCE(
+        NULLIF(trim(raw_user_meta_data->>'full_name'), ''),
+        NULLIF(trim(raw_user_meta_data->>'name'), ''),
+        NULLIF(split_part(lower(trim(COALESCE(email, ''))), '@', 1), ''),
+        'Administrator'
+      )
+    INTO STRICT v_target_uid, v_norm_email, v_email_confirmed, v_display_name
+    FROM auth.users
+    WHERE id = p_user_id
+      AND deleted_at IS NULL;
+  EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+      RAISE EXCEPTION 'Target user account missing or deleted in auth.users'
+        USING ERRCODE = '42501';
+    WHEN TOO_MANY_ROWS THEN
+      RAISE EXCEPTION 'Ambiguous user records found for user id in auth.users'
+        USING ERRCODE = '42501';
+  END;
+
+  IF v_norm_email = '' OR v_norm_email !~ '^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$' THEN
+    RAISE EXCEPTION 'Target user email is missing or invalid'
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF v_email_confirmed IS NULL THEN
+    RAISE EXCEPTION 'Email verification required before bootstrapping administrator'
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- 3. Concurrency Control: Acquire EXCLUSIVE table lock on sarvex_admin_allowlist
+  -- Serializes concurrent first-admin bootstrap calls across both email and UUID entrypoints.
+  LOCK TABLE public.sarvex_admin_allowlist IN EXCLUSIVE MODE;
+
+  -- 4. Idempotent check: Is this verified user already bound as an admin in sarvex_admin_allowlist?
+  SELECT id INTO v_existing_seat_id
+  FROM public.sarvex_admin_allowlist
+  WHERE user_id = v_target_uid
+    AND lower(trim(email)) = v_norm_email
+  LIMIT 1;
+
+  IF v_existing_seat_id IS NOT NULL THEN
+    -- Synchronize non-authoritative profile cache only after confirmed allowlist presence
+    INSERT INTO public.customer_profiles (owner_id, email, display_name, account_role)
+    VALUES (v_target_uid, v_norm_email, v_display_name, 'admin')
+    ON CONFLICT (owner_id) DO UPDATE
+      SET account_role = 'admin',
+          email = COALESCE(public.customer_profiles.email, EXCLUDED.email),
+          display_name = COALESCE(NULLIF(trim(public.customer_profiles.display_name), ''), EXCLUDED.display_name);
+
+    RETURN jsonb_build_object(
+      'success', true,
+      'already_admin', true,
+      'email', v_norm_email,
+      'message', 'This account already holds the initial administrator seat.'
+    );
+  END IF;
+
+  -- 5. Enforce single-first-admin protection if any administrator seat already exists
+  SELECT count(*) INTO v_existing_admin_count
+  FROM public.sarvex_admin_allowlist;
+
+  IF v_existing_admin_count > 0 THEN
+    RETURN jsonb_build_object(
+      'success', false,
+      'already_admin', false,
+      'error', 'First administrator setup is permanently closed because an administrator seat already exists.',
+      'code', '42501'
+    );
+  END IF;
+
+  -- 6. Insert verified target user into authoritative allowlist first
+  INSERT INTO public.sarvex_admin_allowlist (id, user_id, email, created_at)
+  VALUES (gen_random_uuid(), v_target_uid, v_norm_email, NOW());
+
+  -- 7. Synchronize customer_profiles.account_role only after allowlist authorization succeeds
+  INSERT INTO public.customer_profiles (owner_id, email, display_name, account_role)
+  VALUES (v_target_uid, v_norm_email, v_display_name, 'admin')
+  ON CONFLICT (owner_id) DO UPDATE
+    SET account_role = 'admin',
+        email = COALESCE(public.customer_profiles.email, EXCLUDED.email),
+        display_name = COALESCE(NULLIF(trim(public.customer_profiles.display_name), ''), EXCLUDED.display_name);
+
+  RETURN jsonb_build_object(
+    'success', true,
+    'already_admin', false,
+    'email', v_norm_email,
+    'message', 'The first SARVEX administrator seat was assigned.'
+  );
+END;
+$$;
+
+ALTER FUNCTION public.bootstrap_first_admin_for_user(UUID) OWNER TO postgres;
 
 -- B. is_seller_shop_owner(check_shop_id): Server-side verified shop ownership AND approval enforcement
 CREATE OR REPLACE FUNCTION public.is_seller_shop_owner(check_shop_id UUID)
@@ -1711,12 +2335,14 @@ AS $$
     AND check_shop_id IS NOT NULL
     AND EXISTS (
       SELECT 1 FROM public.seller_shops
-      WHERE id = check_shop_id
+      WHERE id = check_shop_id 
         AND owner_id = auth.uid()
         AND approval_status = 'approved'
     )
   ) OR public.is_sarvex_admin();
 $$;
+
+ALTER FUNCTION public.is_seller_shop_owner(UUID) OWNER TO postgres;
 
 -- B2. is_approved_seller_shop(check_shop_id): Safe public helper for product discovery without exposing seller_shops
 CREATE OR REPLACE FUNCTION public.is_approved_seller_shop(check_shop_id UUID)
@@ -1728,7 +2354,7 @@ SET search_path = pg_catalog, public, auth, pg_temp
 AS $$
   SELECT check_shop_id IS NOT NULL AND EXISTS (
     SELECT 1 FROM public.seller_shops
-    WHERE id = check_shop_id
+    WHERE id = check_shop_id 
       AND approval_status = 'approved'
   );
 $$;
@@ -1752,8 +2378,11 @@ BEGIN
 
   v_caller_uid := auth.uid();
 
+  -- B3. is_payout_shop_owner(check_shop_id): Shop ownership check across any approval status (for payout ledger visibility)
+  -- (Defined below after has_verified_purchase)
+
   -- Direct psql administrative session or service_role or Sarvex admin
-  IF (session_user IN ('postgres', 'supabase_admin') AND current_setting('request.jwt.claim.role', true) IS NULL)
+  IF (session_user IN ('postgres', 'supabase_admin') AND NULLIF(current_setting('request.jwt.claim.role', true), '') IS NULL)
      OR current_setting('request.jwt.claim.role', true) = 'service_role'
      OR public.is_sarvex_admin() THEN
     NULL;
@@ -1776,7 +2405,9 @@ BEGIN
 END;
 $$;
 
--- D. order_has_seller_item(check_order_id UUID): Recursion-free seller order header check
+ALTER FUNCTION public.has_verified_purchase(UUID, UUID) OWNER TO postgres;
+
+-- D. order_has_seller_item(check_order_id UUID): Recursion-free approved seller order header check
 CREATE OR REPLACE FUNCTION public.order_has_seller_item(check_order_id UUID)
 RETURNS BOOLEAN
 LANGUAGE sql
@@ -1789,9 +2420,12 @@ AS $$
     JOIN public.seller_shops s ON s.id = oi.seller_shop_id
     WHERE oi.order_id = check_order_id
       AND s.owner_id = auth.uid()
+      AND s.approval_status = 'approved'
       AND auth.uid() IS NOT NULL
   );
 $$;
+
+ALTER FUNCTION public.order_has_seller_item(UUID) OWNER TO postgres;
 
 -- E. is_order_customer(check_order_id UUID): Recursion-free customer order item check
 CREATE OR REPLACE FUNCTION public.is_order_customer(check_order_id UUID)
@@ -1808,6 +2442,26 @@ AS $$
       AND auth.uid() IS NOT NULL
   );
 $$;
+
+ALTER FUNCTION public.is_order_customer(UUID) OWNER TO postgres;
+
+-- F. is_payout_shop_owner(check_shop_id UUID): Recursion-free payout ledger shop ownership check
+CREATE OR REPLACE FUNCTION public.is_payout_shop_owner(check_shop_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+STABLE
+SET search_path = pg_catalog, public, auth, pg_temp
+AS $$
+  SELECT auth.uid() IS NOT NULL
+    AND check_shop_id IS NOT NULL
+    AND EXISTS (
+      SELECT 1 FROM public.seller_shops
+      WHERE id = check_shop_id AND owner_id = auth.uid()
+    );
+$$;
+
+ALTER FUNCTION public.is_payout_shop_owner(UUID) OWNER TO postgres;
 
 -- ============================================================================
 -- 11. RECURSION-FREE IN-MEMORY VALIDATION TRIGGERS (OLD vs NEW)
@@ -1840,7 +2494,7 @@ BEGIN
     -- Block self-granting seller on insert without verified approved shop
     IF NEW.account_role = 'seller' AND NOT v_is_admin THEN
       SELECT EXISTS (
-        SELECT 1 FROM public.seller_shops
+        SELECT 1 FROM public.seller_shops 
         WHERE owner_id = NEW.owner_id AND approval_status = 'approved'
       ) INTO v_has_approved_shop;
 
@@ -1866,7 +2520,7 @@ BEGIN
         RAISE EXCEPTION 'Security Exception: Admin role cannot be acquired via profile update. Must claim via admin allowlist.';
       ELSIF NEW.account_role = 'seller' THEN
         SELECT EXISTS (
-          SELECT 1 FROM public.seller_shops
+          SELECT 1 FROM public.seller_shops 
           WHERE owner_id = NEW.owner_id AND approval_status = 'approved'
         ) INTO v_has_approved_shop;
 
@@ -1885,6 +2539,8 @@ BEGIN
   RETURN NEW;
 END;
 $$;
+
+ALTER FUNCTION public.protect_customer_account_role() OWNER TO postgres;
 
 DROP TRIGGER IF EXISTS trg_protect_customer_account_role ON public.customer_profiles;
 CREATE TRIGGER trg_protect_customer_account_role
@@ -1937,26 +2593,524 @@ BEGIN
           USING ERRCODE = '42501';
       END IF;
 
-      -- 5. Block tampering with verified banking info once approved
-      IF OLD.approval_status = 'approved' AND (
+      -- 5. Block tampering with verified banking/KYC info once approved or suspended
+      IF OLD.approval_status IN ('approved', 'suspended') AND (
          NEW.bank_account IS DISTINCT FROM OLD.bank_account OR
          NEW.ifsc_code IS DISTINCT FROM OLD.ifsc_code OR
-         NEW.upi_id IS DISTINCT FROM OLD.upi_id
+         NEW.upi_id IS DISTINCT FROM OLD.upi_id OR
+         NEW.kyc_document_path IS DISTINCT FROM OLD.kyc_document_path
       ) THEN
-        RAISE EXCEPTION 'Security Exception: Modifying verified banking payout details requires administrator KYC approval.'
+        RAISE EXCEPTION 'Security Exception: Modifying verified banking payout or KYC details requires administrator review.'
           USING ERRCODE = '42501';
       END IF;
     END IF;
   END IF;
+  NEW.updated_at := NOW();
   RETURN NEW;
 END;
 $$;
+
+ALTER FUNCTION public.protect_seller_shop_status() OWNER TO postgres;
 
 DROP TRIGGER IF EXISTS trg_protect_seller_shop_status ON public.seller_shops;
 CREATE TRIGGER trg_protect_seller_shop_status
   BEFORE INSERT OR UPDATE ON public.seller_shops
   FOR EACH ROW
   EXECUTE FUNCTION public.protect_seller_shop_status();
+
+-- B2. Privilege-isolated internal execution context for trusted order RPCs
+-- Enforces postgres ownership and fail-closed catalog/policy/grant verification without dropping or altering mismatched data
+DO $$
+DECLARE
+  v_postgres_oid OID;
+  v_is_super BOOLEAN := FALSE;
+  v_bad_role_privs TEXT;
+  v_schema_oid OID;
+  v_schema_owner_oid OID;
+  v_schema_owner_name TEXT;
+  v_schema_acl aclitem[];
+  v_bad_def_acls TEXT;
+  v_tbl_oid OID;
+  v_relkind "char";
+  v_relpersistence "char";
+  v_relispartition BOOLEAN;
+  v_tbl_owner_oid OID;
+  v_tbl_owner_name TEXT;
+  v_rls_enabled BOOLEAN;
+  v_rls_forced BOOLEAN;
+  v_tbl_acl aclitem[];
+  v_bad_grantees TEXT;
+  v_bad_col_grantees TEXT;
+  v_bad_triggers TEXT;
+  v_bad_rules TEXT;
+  v_bad_inherits TEXT;
+  v_pol_count INTEGER;
+  v_col_count INTEGER;
+  v_missing_cols TEXT;
+  v_att_id SMALLINT;
+  v_att_txid SMALLINT;
+  v_att_op SMALLINT;
+  v_att_order_id SMALLINT;
+  v_att_item_id SMALLINT;
+  v_op_check_count INTEGER := 0;
+  v_op_bad_count INTEGER := 0;
+  v_op_bad_details TEXT := '';
+  v_extracted_ops TEXT[];
+  v_op_literal_count INTEGER := 0;
+  v_target_ops TEXT[] := ARRAY['cancel_order_item', 'cancel_order_stock', 'place_order'];
+  v_has_op_bypass BOOLEAN;
+  v_op_canonical TEXT;
+  v_bad_constraints TEXT;
+  v_pk_ind_oid OID;
+  v_uq_ind_oid OID;
+  v_bad_indexes TEXT;
+  v_con_rec RECORD;
+BEGIN
+  -- 1. Verify required owning role "postgres" exists
+  SELECT oid INTO v_postgres_oid
+  FROM pg_catalog.pg_roles
+  WHERE rolname = 'postgres';
+
+  IF v_postgres_oid IS NULL THEN
+    RAISE EXCEPTION 'Security Violation: Required owning role "postgres" does not exist.'
+      USING ERRCODE = '42704';
+  END IF;
+
+  SELECT COALESCE(r.rolsuper, FALSE) INTO v_is_super
+  FROM pg_catalog.pg_roles r
+  WHERE r.rolname = current_user;
+
+  -- M3. Inspect dangerous privileges or MEMBER/SET ROLE/inherited escalation on API-exposed Supabase roles
+  -- Preserves legitimate Supabase configuration (e.g., service_role BYPASSRLS, authenticator -> anon/authenticated/service_role, supabase_admin)
+  SELECT string_agg(DISTINCT bad_role, '; ')
+  INTO v_bad_role_privs
+  FROM (
+    SELECT format('%I(rolsuper=%s,rolcreaterole=%s,rolcreatedb=%s,rolreplication=%s,rolbypassrls=%s,member_postgres=%s,member_read_all=%s,member_write_all=%s)',
+      r.rolname,
+      r.rolsuper,
+      r.rolcreaterole,
+      r.rolcreatedb,
+      r.rolreplication,
+      r.rolbypassrls,
+      pg_has_role(r.oid, v_postgres_oid, 'MEMBER'),
+      EXISTS (SELECT 1 FROM pg_catalog.pg_roles pr WHERE pr.rolname = 'pg_read_all_data' AND pg_has_role(r.oid, pr.oid, 'MEMBER')),
+      EXISTS (SELECT 1 FROM pg_catalog.pg_roles pr WHERE pr.rolname = 'pg_write_all_data' AND pg_has_role(r.oid, pr.oid, 'MEMBER'))
+    ) AS bad_role
+    FROM pg_catalog.pg_roles r
+    WHERE r.rolname IN ('anon', 'authenticated', 'service_role', 'authenticator')
+      AND (
+        r.rolsuper
+        OR r.rolcreaterole
+        OR r.rolcreatedb
+        OR r.rolreplication
+        OR (r.rolname <> 'service_role' AND r.rolbypassrls)
+        OR pg_has_role(r.oid, v_postgres_oid, 'MEMBER')
+        OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles pr WHERE pr.rolname = 'pg_read_all_data' AND pg_has_role(r.oid, pr.oid, 'MEMBER'))
+        OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles pr WHERE pr.rolname = 'pg_write_all_data' AND pg_has_role(r.oid, pr.oid, 'MEMBER'))
+      )
+  ) s;
+
+  IF v_bad_role_privs IS NOT NULL THEN
+    RAISE EXCEPTION 'Security Violation: API-exposed role(s) hold dangerous privileges or inherited/SET ROLE memberships: %.', v_bad_role_privs
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- 2. Enforce private schema "sarvex_internal" creation & fail-closed postgres ownership (M1)
+  SELECT n.oid, n.nspowner, n.nspacl
+  INTO v_schema_oid, v_schema_owner_oid, v_schema_acl
+  FROM pg_catalog.pg_namespace n
+  WHERE n.nspname = 'sarvex_internal';
+
+  IF v_schema_oid IS NULL THEN
+    IF NOT (v_is_super OR current_user = 'postgres' OR pg_has_role(current_user, 'postgres', 'MEMBER')) THEN
+      RAISE EXCEPTION 'Security Violation: Current role "%" lacks legitimate privileges to create schema sarvex_internal owned by postgres.', current_user
+        USING ERRCODE = '42501';
+    END IF;
+
+    CREATE SCHEMA sarvex_internal AUTHORIZATION postgres;
+
+    SELECT n.oid, n.nspowner, n.nspacl
+    INTO v_schema_oid, v_schema_owner_oid, v_schema_acl
+    FROM pg_catalog.pg_namespace n
+    WHERE n.nspname = 'sarvex_internal';
+  ELSE
+    IF v_schema_owner_oid IS DISTINCT FROM v_postgres_oid THEN
+      v_schema_owner_name := pg_catalog.pg_get_userbyid(v_schema_owner_oid);
+      RAISE EXCEPTION 'Security Violation: Existing schema sarvex_internal is owned by "%" instead of postgres. Manual inspection required.',
+        v_schema_owner_name
+        USING ERRCODE = '42501';
+    END IF;
+
+    -- Fail closed if an existing schema had unexpected grants to non-postgres roles or PUBLIC
+    SELECT string_agg(DISTINCT CASE WHEN grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(grantee) END, ', ')
+    INTO v_bad_grantees
+    FROM pg_catalog.aclexplode(COALESCE(v_schema_acl, pg_catalog.acldefault('n', v_schema_owner_oid)))
+    WHERE grantee = 0 OR grantee <> v_postgres_oid;
+
+    IF v_bad_grantees IS NOT NULL THEN
+      RAISE EXCEPTION 'Security Violation: Existing schema sarvex_internal has unexpected privilege grant(s) to: %.', v_bad_grantees
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
+  IF v_schema_owner_oid IS DISTINCT FROM v_postgres_oid THEN
+    RAISE EXCEPTION 'Security Violation: Failed to enforce postgres ownership on schema sarvex_internal.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  REVOKE ALL ON SCHEMA sarvex_internal FROM PUBLIC, anon, authenticated, service_role;
+
+  SELECT n.nspacl INTO v_schema_acl FROM pg_catalog.pg_namespace n WHERE n.oid = v_schema_oid;
+  SELECT string_agg(DISTINCT CASE WHEN grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(grantee) END, ', ')
+  INTO v_bad_grantees
+  FROM pg_catalog.aclexplode(COALESCE(v_schema_acl, pg_catalog.acldefault('n', v_schema_owner_oid)))
+  WHERE grantee = 0 OR grantee <> v_postgres_oid;
+
+  IF v_bad_grantees IS NOT NULL THEN
+    RAISE EXCEPTION 'Security Violation: Schema sarvex_internal retains unexpected privilege grant(s) to: %.', v_bad_grantees
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- M2. Inspect pg_default_acl scoped strictly to sarvex_internal (leaves global/public defaults untouched)
+  SELECT string_agg(
+    DISTINCT format('defaclrole=%s objtype=%s grantee=%s',
+      pg_catalog.pg_get_userbyid(d.defaclrole),
+      d.defaclobjtype,
+      CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(x.grantee) END
+    ),
+    '; '
+  )
+  INTO v_bad_def_acls
+  FROM pg_catalog.pg_default_acl d
+  CROSS JOIN LATERAL pg_catalog.aclexplode(d.defaclacl) x
+  WHERE d.defaclnamespace = v_schema_oid
+    AND (x.grantee = 0 OR x.grantee <> v_postgres_oid);
+
+  IF v_bad_def_acls IS NOT NULL THEN
+    RAISE EXCEPTION 'Security Violation: Schema sarvex_internal has unexpected pg_default_acl grant(s): %.', v_bad_def_acls
+      USING ERRCODE = '42501';
+  END IF;
+
+  -- 3. Create or fail-closed verify sarvex_internal.order_rpc_context
+  SELECT c.oid, c.relkind, c.relpersistence, c.relowner, c.relrowsecurity, c.relforcerowsecurity, c.relacl, c.relispartition
+  INTO v_tbl_oid, v_relkind, v_relpersistence, v_tbl_owner_oid, v_rls_enabled, v_rls_forced, v_tbl_acl, v_relispartition
+  FROM pg_catalog.pg_class c
+  WHERE c.relnamespace = v_schema_oid
+    AND c.relname = 'order_rpc_context';
+
+  IF v_tbl_oid IS NULL THEN
+    CREATE TABLE sarvex_internal.order_rpc_context (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      txid BIGINT NOT NULL,
+      backend_pid INTEGER NOT NULL,
+      operation TEXT NOT NULL CHECK (operation IN ('place_order', 'cancel_order_stock', 'cancel_order_item')),
+      order_id UUID NOT NULL,
+      order_item_id UUID NOT NULL,
+      product_id UUID,
+      expected_stock_delta INTEGER,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (txid, operation, order_id, order_item_id)
+    );
+
+    ALTER TABLE sarvex_internal.order_rpc_context OWNER TO postgres;
+    REVOKE ALL ON TABLE sarvex_internal.order_rpc_context FROM PUBLIC, anon, authenticated, service_role;
+    ALTER TABLE sarvex_internal.order_rpc_context ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE sarvex_internal.order_rpc_context FORCE ROW LEVEL SECURITY;
+
+    SELECT c.oid, c.relowner, c.relrowsecurity, c.relforcerowsecurity, c.relacl
+    INTO v_tbl_oid, v_tbl_owner_oid, v_rls_enabled, v_rls_forced, v_tbl_acl
+    FROM pg_catalog.pg_class c
+    WHERE c.relnamespace = v_schema_oid
+      AND c.relname = 'order_rpc_context';
+
+    IF v_tbl_oid IS NULL OR v_tbl_owner_oid IS DISTINCT FROM v_postgres_oid OR NOT (v_rls_enabled AND v_rls_forced) THEN
+      RAISE EXCEPTION 'Security Violation: Failed to enforce ownership or FORCE ROW LEVEL SECURITY on sarvex_internal.order_rpc_context.'
+        USING ERRCODE = '42501';
+    END IF;
+
+    SELECT string_agg(DISTINCT CASE WHEN grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(grantee) END, ', ')
+    INTO v_bad_grantees
+    FROM pg_catalog.aclexplode(COALESCE(v_tbl_acl, pg_catalog.acldefault('r', v_tbl_owner_oid)))
+    WHERE grantee = 0 OR grantee <> v_postgres_oid;
+
+    IF v_bad_grantees IS NOT NULL THEN
+      RAISE EXCEPTION 'Security Violation: Newly created sarvex_internal.order_rpc_context has unexpected privilege grant(s) to: %.', v_bad_grantees
+        USING ERRCODE = '42501';
+    END IF;
+  ELSE
+    -- Existing object: Fail-closed catalog verification (never drops/recreates or wipes valid context rows)
+    IF v_relkind <> 'r' OR v_relpersistence <> 'p' OR v_relispartition THEN
+      RAISE EXCEPTION 'Security Violation: sarvex_internal.order_rpc_context must be a standalone permanent ordinary table (found relkind=%, relpersistence=%, relispartition=%).',
+        v_relkind, v_relpersistence, v_relispartition
+        USING ERRCODE = '42809';
+    END IF;
+
+    -- M5. Fail closed on unexpected table ownership (never transfer untrusted pre-existing table)
+    IF v_tbl_owner_oid IS DISTINCT FROM v_postgres_oid THEN
+      v_tbl_owner_name := pg_catalog.pg_get_userbyid(v_tbl_owner_oid);
+      RAISE EXCEPTION 'Security Violation: Existing sarvex_internal.order_rpc_context is owned by "%" instead of postgres. Manual inspection required.',
+        v_tbl_owner_name
+        USING ERRCODE = '42501';
+    END IF;
+
+    -- M4. Reject unexpected non-internal triggers, rewrite rules, and inheritance relationships
+    SELECT string_agg(t.tgname, ', ' ORDER BY t.tgname)
+    INTO v_bad_triggers
+    FROM pg_catalog.pg_trigger t
+    WHERE t.tgrelid = v_tbl_oid
+      AND NOT t.tgisinternal;
+
+    IF v_bad_triggers IS NOT NULL THEN
+      RAISE EXCEPTION 'Security Violation: Existing sarvex_internal.order_rpc_context has unexpected trigger(s): %.', v_bad_triggers
+        USING ERRCODE = '42501';
+    END IF;
+
+    SELECT string_agg(rw.rulename, ', ' ORDER BY rw.rulename)
+    INTO v_bad_rules
+    FROM pg_catalog.pg_rewrite rw
+    WHERE rw.ev_class = v_tbl_oid;
+
+    IF v_bad_rules IS NOT NULL THEN
+      RAISE EXCEPTION 'Security Violation: Existing sarvex_internal.order_rpc_context has unexpected rewrite rule(s): %.', v_bad_rules
+        USING ERRCODE = '42501';
+    END IF;
+
+    SELECT string_agg(
+      CASE WHEN i.inhrelid = v_tbl_oid THEN 'parent:' || i.inhparent::regclass::text
+           ELSE 'child:' || i.inhrelid::regclass::text END,
+      ', '
+    )
+    INTO v_bad_inherits
+    FROM pg_catalog.pg_inherits i
+    WHERE i.inhrelid = v_tbl_oid OR i.inhparent = v_tbl_oid;
+
+    IF v_bad_inherits IS NOT NULL THEN
+      RAISE EXCEPTION 'Security Violation: Existing sarvex_internal.order_rpc_context participates in table inheritance (%).', v_bad_inherits
+        USING ERRCODE = '42501';
+    END IF;
+
+    IF NOT (v_rls_enabled AND v_rls_forced) THEN
+      RAISE EXCEPTION 'Security Violation: Existing sarvex_internal.order_rpc_context must have RLS and FORCE ROW LEVEL SECURITY enabled (rls=%, force=%).',
+        v_rls_enabled, v_rls_forced
+        USING ERRCODE = '42501';
+    END IF;
+
+    SELECT count(*) INTO v_pol_count
+    FROM pg_catalog.pg_policy p
+    WHERE p.polrelid = v_tbl_oid;
+
+    IF v_pol_count > 0 THEN
+      RAISE EXCEPTION 'Security Violation: Existing sarvex_internal.order_rpc_context contains % unexpected RLS policy/policies.', v_pol_count
+        USING ERRCODE = '42501';
+    END IF;
+
+    SELECT string_agg(DISTINCT CASE WHEN grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(grantee) END, ', ')
+    INTO v_bad_grantees
+    FROM pg_catalog.aclexplode(COALESCE(v_tbl_acl, pg_catalog.acldefault('r', v_tbl_owner_oid)))
+    WHERE grantee = 0 OR grantee <> v_postgres_oid;
+
+    IF v_bad_grantees IS NOT NULL THEN
+      RAISE EXCEPTION 'Security Violation: Existing sarvex_internal.order_rpc_context has unexpected privilege grant(s) to: %.', v_bad_grantees
+        USING ERRCODE = '42501';
+    END IF;
+
+    -- M5. Inspect column-level ACLs (ignore NULL attacl; fail closed on explicit non-postgres/PUBLIC grants)
+    SELECT string_agg(
+      DISTINCT format('%I:%s', a.attname, CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(x.grantee) END),
+      ', '
+    )
+    INTO v_bad_col_grantees
+    FROM pg_catalog.pg_attribute a
+    CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) x
+    WHERE a.attrelid = v_tbl_oid
+      AND a.attnum > 0
+      AND NOT a.attisdropped
+      AND a.attacl IS NOT NULL
+      AND (x.grantee = 0 OR x.grantee <> v_postgres_oid);
+
+    IF v_bad_col_grantees IS NOT NULL THEN
+      RAISE EXCEPTION 'Security Violation: Existing sarvex_internal.order_rpc_context has unexpected column-level privilege grant(s): %.', v_bad_col_grantees
+        USING ERRCODE = '42501';
+    END IF;
+
+    -- M6. Verify exact 9-column structure, types, NOT NULL, generated/identity attributes, and pg_attrdef defaults
+    SELECT count(*) INTO v_col_count
+    FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid = v_tbl_oid
+      AND a.attnum > 0
+      AND NOT a.attisdropped;
+
+    SELECT string_agg(exp.col_name, ', ')
+    INTO v_missing_cols
+    FROM (
+      VALUES
+        ('id',                   'uuid',                     TRUE,  TRUE),
+        ('txid',                 'bigint',                   TRUE,  FALSE),
+        ('backend_pid',          'integer',                  TRUE,  FALSE),
+        ('operation',            'text',                     TRUE,  FALSE),
+        ('order_id',             'uuid',                     TRUE,  FALSE),
+        ('order_item_id',        'uuid',                     TRUE,  FALSE),
+        ('product_id',           'uuid',                     FALSE, FALSE),
+        ('expected_stock_delta', 'integer',                  FALSE, FALSE),
+        ('created_at',           'timestamp with time zone', TRUE,  TRUE)
+    ) AS exp(col_name, col_type, col_notnull, exp_has_def)
+    LEFT JOIN pg_catalog.pg_attribute a
+      ON a.attrelid = v_tbl_oid
+     AND a.attname = exp.col_name
+     AND a.attnum > 0
+     AND NOT a.attisdropped
+    LEFT JOIN pg_catalog.pg_attrdef d
+      ON d.adrelid = a.attrelid
+     AND d.adnum = a.attnum
+    WHERE a.attnum IS NULL
+       OR pg_catalog.format_type(a.atttypid, a.atttypmod) <> exp.col_type
+       OR a.attnotnull <> exp.col_notnull
+       OR COALESCE(a.attgenerated::text, '') <> ''
+       OR COALESCE(a.attidentity::text, '') <> ''
+       OR a.atthasdef <> exp.exp_has_def
+       OR (NOT exp.exp_has_def AND d.oid IS NOT NULL)
+       OR (
+         exp.exp_has_def AND (
+           d.oid IS NULL
+           OR (
+             exp.col_name = 'id'
+             AND lower(regexp_replace(pg_catalog.pg_get_expr(d.adbin, d.adrelid), '\s+', '', 'g'))
+                 NOT IN ('gen_random_uuid()', 'pg_catalog.gen_random_uuid()', 'extensions.gen_random_uuid()')
+           )
+           OR (
+             exp.col_name = 'created_at'
+             AND lower(regexp_replace(pg_catalog.pg_get_expr(d.adbin, d.adrelid), '\s+', '', 'g'))
+                 NOT IN ('now()', 'pg_catalog.now()', 'current_timestamp', 'transaction_timestamp()', 'pg_catalog.transaction_timestamp()')
+           )
+         )
+       );
+
+    IF v_col_count <> 9 OR v_missing_cols IS NOT NULL THEN
+      RAISE EXCEPTION 'Catalog Mismatch: sarvex_internal.order_rpc_context columns or defaults failed verification (count=%, mismatched/missing=%).',
+        v_col_count, COALESCE(v_missing_cols, 'none')
+        USING ERRCODE = '42804';
+    END IF;
+
+    SELECT a.attnum INTO v_att_id       FROM pg_catalog.pg_attribute a WHERE a.attrelid = v_tbl_oid AND a.attname = 'id'            AND NOT a.attisdropped;
+    SELECT a.attnum INTO v_att_txid     FROM pg_catalog.pg_attribute a WHERE a.attrelid = v_tbl_oid AND a.attname = 'txid'          AND NOT a.attisdropped;
+    SELECT a.attnum INTO v_att_op       FROM pg_catalog.pg_attribute a WHERE a.attrelid = v_tbl_oid AND a.attname = 'operation'     AND NOT a.attisdropped;
+    SELECT a.attnum INTO v_att_order_id FROM pg_catalog.pg_attribute a WHERE a.attrelid = v_tbl_oid AND a.attname = 'order_id'      AND NOT a.attisdropped;
+    SELECT a.attnum INTO v_att_item_id  FROM pg_catalog.pg_attribute a WHERE a.attrelid = v_tbl_oid AND a.attname = 'order_item_id' AND NOT a.attisdropped;
+
+    -- M7. Reject unexpected or deferrable constraints without rejecting PG18+ internal NOT NULL ('n') constraints
+    SELECT string_agg(format('%I(%s)', c.conname, c.contype), ', ' ORDER BY c.conname)
+    INTO v_bad_constraints
+    FROM pg_catalog.pg_constraint c
+    WHERE c.conrelid = v_tbl_oid
+      AND (
+        c.contype NOT IN ('p', 'c', 'u', 'n')
+        OR c.condeferrable
+        OR NOT c.convalidated
+        OR (c.contype = 'p' AND c.conkey IS DISTINCT FROM ARRAY[v_att_id])
+        OR (c.contype = 'c' AND c.conkey IS DISTINCT FROM ARRAY[v_att_op])
+        OR (c.contype = 'u' AND c.conkey IS DISTINCT FROM ARRAY[v_att_txid, v_att_op, v_att_order_id, v_att_item_id])
+      );
+
+    IF v_bad_constraints IS NOT NULL THEN
+      RAISE EXCEPTION 'Catalog Mismatch: sarvex_internal.order_rpc_context has unexpected or invalid constraint(s): %.', v_bad_constraints
+        USING ERRCODE = '42804';
+    END IF;
+
+    -- Verify Primary Key on (id) and capture backing index OID
+    SELECT c.conindid INTO v_pk_ind_oid
+    FROM pg_catalog.pg_constraint c
+    WHERE c.conrelid = v_tbl_oid
+      AND c.contype = 'p'
+      AND c.conkey = ARRAY[v_att_id]
+    LIMIT 1;
+
+    IF v_pk_ind_oid IS NULL OR v_pk_ind_oid = 0 THEN
+      RAISE EXCEPTION 'Catalog Mismatch: sarvex_internal.order_rpc_context is missing expected PRIMARY KEY (id).'
+        USING ERRCODE = '42804';
+    END IF;
+
+    -- Verify strictly one safe CHECK constraint on operation ('place_order', 'cancel_order_stock', 'cancel_order_item')
+    FOR v_con_rec IN
+      SELECT c.conname, pg_catalog.pg_get_constraintdef(c.oid) AS cdef
+      FROM pg_catalog.pg_constraint c
+      WHERE c.conrelid = v_tbl_oid
+        AND c.contype = 'c'
+        AND c.conkey = ARRAY[v_att_op]
+    LOOP
+      v_has_op_bypass := (
+        v_con_rec.cdef ~* '\m(AND|OR|NOT|IS\s+NULL|IS\s+NOT\s+NULL|CASE|WHEN|THEN|ELSE|LIKE|ILIKE|SIMILAR|BETWEEN|COALESCE|NULLIF|TRUE|FALSE)\M'
+        OR v_con_rec.cdef ~ '(!=|<>|[><~|!])'
+      );
+
+      IF v_has_op_bypass THEN
+        v_op_bad_count := v_op_bad_count + 1;
+        v_op_bad_details := v_op_bad_details || format('%I: disallowed operators in "%s"; ', v_con_rec.conname, v_con_rec.cdef);
+        CONTINUE;
+      END IF;
+
+      SELECT array_agg(DISTINCT val ORDER BY val), count(*)
+      INTO v_extracted_ops, v_op_literal_count
+      FROM (
+        SELECT (regexp_matches(v_con_rec.cdef, '''([^'']*)''', 'g'))[1] AS val
+      ) s;
+
+      v_op_canonical := v_con_rec.cdef;
+      v_op_canonical := regexp_replace(v_op_canonical, '''[^'']*''', 'X', 'g');
+      v_op_canonical := regexp_replace(v_op_canonical, '::\s*(pg_catalog\.)?(text|character\s+varying|varchar)\M(\s*\[\s*\])?', '', 'gi');
+      v_op_canonical := regexp_replace(v_op_canonical, '[\s\(\)]+', '', 'g');
+
+      IF v_op_literal_count = 3
+         AND v_extracted_ops = v_target_ops
+         AND v_op_canonical = 'CHECKoperation=ANYARRAY[X,X,X]' THEN
+        v_op_check_count := v_op_check_count + 1;
+      ELSE
+        v_op_bad_count := v_op_bad_count + 1;
+        v_op_bad_details := v_op_bad_details || format('%I: unexpected structure/values (%s, count=%s, canonical="%s"); ',
+          v_con_rec.conname, COALESCE(v_extracted_ops::text, 'NULL'), v_op_literal_count, COALESCE(v_op_canonical, ''));
+      END IF;
+    END LOOP;
+
+    IF v_op_bad_count > 0 OR v_op_check_count <> 1 THEN
+      RAISE EXCEPTION 'Catalog Mismatch: sarvex_internal.order_rpc_context operation CHECK verification failed (valid=%, bad=%, details=%).',
+        v_op_check_count, v_op_bad_count, v_op_bad_details
+        USING ERRCODE = '42804';
+    END IF;
+
+    -- Verify UNIQUE constraint covering (txid, operation, order_id, order_item_id) and capture backing index OID
+    SELECT c.conindid INTO v_uq_ind_oid
+    FROM pg_catalog.pg_constraint c
+    WHERE c.conrelid = v_tbl_oid
+      AND c.contype = 'u'
+      AND c.conkey = ARRAY[v_att_txid, v_att_op, v_att_order_id, v_att_item_id]
+    LIMIT 1;
+
+    IF v_uq_ind_oid IS NULL OR v_uq_ind_oid = 0 THEN
+      RAISE EXCEPTION 'Catalog Mismatch: sarvex_internal.order_rpc_context is missing expected UNIQUE (txid, operation, order_id, order_item_id) constraint.'
+        USING ERRCODE = '42804';
+    END IF;
+
+    -- Verify only PK and UNIQUE backing indexes exist on order_rpc_context (reject expression/partial/extra indexes)
+    SELECT string_agg(idx_cls.relname, ', ' ORDER BY idx_cls.relname)
+    INTO v_bad_indexes
+    FROM pg_catalog.pg_index i
+    JOIN pg_catalog.pg_class idx_cls ON idx_cls.oid = i.indexrelid
+    WHERE i.indrelid = v_tbl_oid
+      AND (
+        i.indexrelid NOT IN (v_pk_ind_oid, v_uq_ind_oid)
+        OR i.indexprs IS NOT NULL
+        OR i.indpred IS NOT NULL
+        OR NOT i.indisvalid
+        OR NOT i.indisready
+        OR NOT i.indislive
+        OR NOT i.indisunique
+      );
+
+    IF v_bad_indexes IS NOT NULL THEN
+      RAISE EXCEPTION 'Security Violation: sarvex_internal.order_rpc_context has unexpected or invalid index(es): %.', v_bad_indexes
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+END $$;
 
 -- C. Trigger on order_items: Sellers can ONLY alter item_status to permitted transitions
 CREATE OR REPLACE FUNCTION public.protect_order_item_fields()
@@ -1969,10 +3123,13 @@ DECLARE
   v_caller_uid UUID;
   v_shop_owner UUID;
   v_shop_status TEXT;
+  v_ctx_id UUID;
+  v_ctx_order_id UUID;
+  v_ctx_item_id UUID;
 BEGIN
   -- 1. Direct psql/CLI administrative session bypass
-  IF session_user IN ('postgres', 'supabase_admin')
-     AND current_setting('request.jwt.claim.role', true) IS NULL THEN
+  IF session_user IN ('postgres', 'supabase_admin') 
+     AND NULLIF(current_setting('request.jwt.claim.role', true), '') IS NULL THEN
     RETURN NEW;
   END IF;
 
@@ -1983,6 +3140,49 @@ BEGIN
 
   -- 3. Sarvex Administrator bypass (Allowlist verified)
   IF public.is_sarvex_admin() THEN
+    RETURN NEW;
+  END IF;
+
+  -- 3a. Authorized internal cancel_sarvex_order() RPC context (privilege-isolated table + relational proof)
+  SELECT id, order_id, order_item_id
+  INTO v_ctx_id, v_ctx_order_id, v_ctx_item_id
+  FROM sarvex_internal.order_rpc_context
+  WHERE txid = txid_current()
+    AND backend_pid = pg_backend_pid()
+    AND operation = 'cancel_order_item'
+    AND order_id = OLD.order_id
+    AND order_item_id = OLD.id
+  LIMIT 1;
+
+  IF v_ctx_id IS NOT NULL THEN
+    IF (to_jsonb(NEW) - 'item_status') IS DISTINCT FROM (to_jsonb(OLD) - 'item_status') THEN
+      RAISE EXCEPTION 'Security Exception: Internal cancellation can only modify item_status.'
+        USING ERRCODE = '42501';
+    END IF;
+
+    IF NEW.item_status IS DISTINCT FROM 'cancelled' OR OLD.item_status = 'cancelled' THEN
+      RAISE EXCEPTION 'Security Exception: Invalid order item cancellation state transition.'
+        USING ERRCODE = '22023';
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1
+      FROM public.orders o
+      WHERE o.id = OLD.order_id
+        AND (
+          public.is_sarvex_admin()
+          OR (
+            auth.uid() IS NOT NULL
+            AND o.customer_id = auth.uid()
+            AND o.status IN ('placed', 'confirmed')
+            AND OLD.item_status IN ('placed', 'confirmed')
+          )
+        )
+    ) THEN
+      RAISE EXCEPTION 'Unauthorized: Order item is not eligible for customer cancellation.'
+        USING ERRCODE = '42501';
+    END IF;
+
     RETURN NEW;
   END IF;
 
@@ -2054,12 +3254,14 @@ BEGIN
   ELSIF OLD.item_status = 'packed' AND NEW.item_status IN ('shipped', 'cancelled') THEN
     RETURN NEW;
   ELSE
-    RAISE EXCEPTION 'Invalid status transition by seller: cannot transition from % to %',
+    RAISE EXCEPTION 'Invalid status transition by seller: cannot transition from % to %', 
       OLD.item_status, NEW.item_status
       USING ERRCODE = '22023';
   END IF;
 END;
 $$;
+
+ALTER FUNCTION public.protect_order_item_fields() OWNER TO postgres;
 
 DROP TRIGGER IF EXISTS trg_protect_order_item_fields ON public.order_items;
 CREATE TRIGGER trg_protect_order_item_fields
@@ -2074,9 +3276,15 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, public, auth, pg_temp
 AS $$
+DECLARE
+  v_ctx_id UUID;
+  v_ctx_op TEXT;
+  v_ctx_order_id UUID;
+  v_ctx_item_id UUID;
+  v_ctx_delta INTEGER;
 BEGIN
   -- 1. Direct psql/CLI administrative session, service_role or Sarvex admin bypass
-  IF (session_user IN ('postgres', 'supabase_admin') AND current_setting('request.jwt.claim.role', true) IS NULL)
+  IF (session_user IN ('postgres', 'supabase_admin') AND NULLIF(current_setting('request.jwt.claim.role', true), '') IS NULL)
      OR current_setting('request.jwt.claim.role', true) = 'service_role'
      OR public.is_sarvex_admin() THEN
     RETURN NEW;
@@ -2124,8 +3332,80 @@ BEGIN
       END;
     END IF;
 
-    -- If other fields changed, seller ownership and immutability checks apply
+    -- If other fields changed, check authorized internal RPC context before seller ownership & immutability checks
     IF (to_jsonb(NEW) - 'rating' - 'rating_count' - 'updated_at') IS DISTINCT FROM (to_jsonb(OLD) - 'rating' - 'rating_count' - 'updated_at') THEN
+      SELECT id, operation, order_id, order_item_id, expected_stock_delta
+      INTO v_ctx_id, v_ctx_op, v_ctx_order_id, v_ctx_item_id, v_ctx_delta
+      FROM sarvex_internal.order_rpc_context
+      WHERE txid = txid_current()
+        AND backend_pid = pg_backend_pid()
+        AND operation IN ('place_order', 'cancel_order_stock')
+        AND product_id = OLD.id
+      LIMIT 1;
+
+      IF v_ctx_id IS NOT NULL THEN
+        IF (to_jsonb(NEW) - 'stock_quantity' - 'updated_at') IS DISTINCT FROM (to_jsonb(OLD) - 'stock_quantity' - 'updated_at') THEN
+          RAISE EXCEPTION 'Security Exception: Internal order RPC can only modify product stock_quantity.'
+            USING ERRCODE = '42501';
+        END IF;
+
+        IF NEW.stock_quantity IS NULL OR NEW.stock_quantity < 0 THEN
+          RAISE EXCEPTION 'Security Exception: Product stock_quantity cannot be NULL or negative.'
+            USING ERRCODE = '23514';
+        END IF;
+
+        IF (NEW.stock_quantity - COALESCE(OLD.stock_quantity, 0)) IS DISTINCT FROM v_ctx_delta THEN
+          RAISE EXCEPTION 'Security Exception: Product stock_quantity change does not match authorized order delta.'
+            USING ERRCODE = '42501';
+        END IF;
+
+        IF v_ctx_op = 'place_order' THEN
+          IF OLD.stock_quantity IS NULL OR v_ctx_delta >= 0 OR NOT EXISTS (
+            SELECT 1
+            FROM public.order_items oi
+            JOIN public.orders o ON o.id = oi.order_id
+            WHERE oi.id = v_ctx_item_id
+              AND oi.order_id = v_ctx_order_id
+              AND oi.product_id = OLD.id
+              AND oi.quantity = (-v_ctx_delta)
+              AND oi.item_status = 'placed'
+              AND (o.customer_id = auth.uid() OR public.is_sarvex_admin())
+          ) THEN
+            RAISE EXCEPTION 'Security Exception: Checkout stock deduction failed relational order verification.'
+              USING ERRCODE = '42501';
+          END IF;
+        ELSIF v_ctx_op = 'cancel_order_stock' THEN
+          IF v_ctx_delta <= 0 OR NOT EXISTS (
+            SELECT 1
+            FROM public.order_items oi
+            JOIN public.orders o ON o.id = oi.order_id
+            WHERE oi.id = v_ctx_item_id
+              AND oi.order_id = v_ctx_order_id
+              AND oi.product_id = OLD.id
+              AND oi.quantity = v_ctx_delta
+              AND oi.item_status <> 'cancelled'
+              AND (
+                public.is_sarvex_admin()
+                OR (
+                  auth.uid() IS NOT NULL
+                  AND o.customer_id = auth.uid()
+                  AND o.status IN ('placed', 'confirmed')
+                  AND oi.item_status IN ('placed', 'confirmed')
+                )
+              )
+          ) THEN
+            RAISE EXCEPTION 'Security Exception: Cancellation stock restoration failed relational order verification.'
+              USING ERRCODE = '42501';
+          END IF;
+        ELSE
+          RAISE EXCEPTION 'Security Exception: Unrecognized internal product operation.'
+            USING ERRCODE = '42501';
+        END IF;
+
+        NEW.updated_at := NOW();
+        RETURN NEW;
+      END IF;
+
       -- Verify seller ownership
       IF NOT public.is_seller_shop_owner(OLD.seller_shop_id) THEN
         RAISE EXCEPTION 'Security Exception: Cannot modify products belonging to another seller.'
@@ -2155,6 +3435,8 @@ BEGIN
   RETURN NEW;
 END;
 $$;
+
+ALTER FUNCTION public.protect_product_fields() OWNER TO postgres;
 
 DROP TRIGGER IF EXISTS trg_protect_product_fields ON public.products;
 CREATE TRIGGER trg_protect_product_fields
@@ -2196,8 +3478,8 @@ BEGIN
 
   ELSIF TG_OP = 'UPDATE' THEN
     IF NOT public.is_sarvex_admin() THEN
-      IF NEW.customer_id IS DISTINCT FROM OLD.customer_id OR
-         NEW.product_id IS DISTINCT FROM OLD.product_id OR
+      IF NEW.customer_id IS DISTINCT FROM OLD.customer_id OR 
+         NEW.product_id IS DISTINCT FROM OLD.product_id OR 
          NEW.is_verified_buyer IS DISTINCT FROM OLD.is_verified_buyer THEN
         RAISE EXCEPTION 'Security Exception: Immutable review fields cannot be altered.';
       END IF;
@@ -2216,6 +3498,8 @@ BEGIN
   RETURN NEW;
 END;
 $$;
+
+ALTER FUNCTION public.protect_and_verify_review() OWNER TO postgres;
 
 DROP TRIGGER IF EXISTS trg_protect_and_verify_review ON public.reviews;
 CREATE TRIGGER trg_protect_and_verify_review
@@ -2273,6 +3557,8 @@ BEGIN
 END;
 $$;
 
+ALTER FUNCTION public.sync_product_review_stats() OWNER TO postgres;
+
 DROP TRIGGER IF EXISTS trg_sync_product_reviews ON public.reviews;
 CREATE TRIGGER trg_sync_product_reviews
   AFTER INSERT OR DELETE OR UPDATE OF rating, product_id ON public.reviews
@@ -2301,6 +3587,8 @@ BEGIN
   RETURN NULL;
 END;
 $$;
+
+ALTER FUNCTION public.sync_review_helpful_count() OWNER TO postgres;
 
 DROP TRIGGER IF EXISTS trg_sync_review_helpful_count ON public.review_helpful_votes;
 CREATE TRIGGER trg_sync_review_helpful_count
@@ -2340,7 +3628,7 @@ BEGIN
   PERFORM 1 FROM public.orders WHERE id = v_order_id FOR UPDATE;
 
   -- Compute counts of distinct item statuses for this parent order
-  SELECT
+  SELECT 
     COUNT(*),
     COUNT(*) FILTER (WHERE item_status = 'delivered'),
     COUNT(*) FILTER (WHERE item_status = 'out_for_delivery'),
@@ -2348,7 +3636,7 @@ BEGIN
     COUNT(*) FILTER (WHERE item_status = 'packed'),
     COUNT(*) FILTER (WHERE item_status = 'confirmed'),
     COUNT(*) FILTER (WHERE item_status = 'cancelled')
-  INTO
+  INTO 
     v_total_count,
     v_delivered_count,
     v_out_for_delivery_count,
@@ -2388,7 +3676,7 @@ BEGIN
   IF TG_OP = 'UPDATE' AND OLD.order_id IS DISTINCT FROM NEW.order_id AND OLD.order_id IS NOT NULL THEN
     PERFORM 1 FROM public.orders WHERE id = OLD.order_id FOR UPDATE;
 
-    SELECT
+    SELECT 
       COUNT(*),
       COUNT(*) FILTER (WHERE item_status = 'delivered'),
       COUNT(*) FILTER (WHERE item_status = 'out_for_delivery'),
@@ -2396,7 +3684,7 @@ BEGIN
       COUNT(*) FILTER (WHERE item_status = 'packed'),
       COUNT(*) FILTER (WHERE item_status = 'confirmed'),
       COUNT(*) FILTER (WHERE item_status = 'cancelled')
-    INTO
+    INTO 
       v_total_count,
       v_delivered_count,
       v_out_for_delivery_count,
@@ -2434,11 +3722,213 @@ BEGIN
 END;
 $$;
 
+ALTER FUNCTION public.sync_parent_order_status() OWNER TO postgres;
+
 DROP TRIGGER IF EXISTS trg_sync_parent_order_status ON public.order_items;
 CREATE TRIGGER trg_sync_parent_order_status
   AFTER INSERT OR DELETE OR UPDATE OF item_status, order_id ON public.order_items
   FOR EACH ROW
   EXECUTE FUNCTION public.sync_parent_order_status();
+
+-- H. Trigger on customer_addresses: Enforce owner immutability & single default address
+CREATE OR REPLACE FUNCTION public.protect_customer_address()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, auth, pg_temp
+AS $$
+BEGIN
+  IF NOT public.is_sarvex_admin() THEN
+    IF TG_OP = 'INSERT' THEN
+      NEW.owner_id := auth.uid();
+      IF NEW.owner_id IS NULL THEN
+        RAISE EXCEPTION 'Authentication required to save a delivery address.' USING ERRCODE = '42501';
+      END IF;
+    ELSIF TG_OP = 'UPDATE' THEN
+      IF NEW.owner_id IS DISTINCT FROM OLD.owner_id THEN
+        RAISE EXCEPTION 'Address ownership cannot be transferred.' USING ERRCODE = '42501';
+      END IF;
+    END IF;
+  END IF;
+
+  IF NEW.is_default = TRUE THEN
+    UPDATE public.customer_addresses
+    SET is_default = FALSE
+    WHERE owner_id = NEW.owner_id AND id IS DISTINCT FROM NEW.id AND is_default = TRUE;
+  END IF;
+
+  NEW.updated_at := NOW();
+  RETURN NEW;
+END;
+$$;
+
+ALTER FUNCTION public.protect_customer_address() OWNER TO postgres;
+
+DROP TRIGGER IF EXISTS trg_protect_customer_address ON public.customer_addresses;
+CREATE TRIGGER trg_protect_customer_address
+  BEFORE INSERT OR UPDATE ON public.customer_addresses
+  FOR EACH ROW
+  EXECUTE FUNCTION public.protect_customer_address();
+
+-- I. Trigger on seller_payouts: Enforce admin-only mutations & consistent net payout
+CREATE OR REPLACE FUNCTION public.protect_seller_payouts()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, auth, pg_temp
+AS $$
+BEGIN
+  IF NOT public.is_sarvex_admin() THEN
+    RAISE EXCEPTION 'Security Exception: Only SARVEX administrators can create or modify seller payout records.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  IF NEW.net_payable IS DISTINCT FROM GREATEST(0, ROUND((NEW.gross_amount - NEW.commission_amount)::numeric, 2)) THEN
+    NEW.net_payable := GREATEST(0, ROUND((NEW.gross_amount - NEW.commission_amount)::numeric, 2));
+  END IF;
+
+  IF NEW.payout_status = 'settled' AND NEW.settled_at IS NULL THEN
+    NEW.settled_at := NOW();
+  END IF;
+
+  IF TG_OP = 'INSERT' AND NEW.created_by IS NULL THEN
+    NEW.created_by := auth.uid();
+  END IF;
+
+  NEW.updated_at := NOW();
+  RETURN NEW;
+END;
+$$;
+
+ALTER FUNCTION public.protect_seller_payouts() OWNER TO postgres;
+
+DROP TRIGGER IF EXISTS trg_protect_seller_payouts ON public.seller_payouts;
+CREATE TRIGGER trg_protect_seller_payouts
+  BEFORE INSERT OR UPDATE ON public.seller_payouts
+  FOR EACH ROW
+  EXECUTE FUNCTION public.protect_seller_payouts();
+
+-- J. Trigger on admin_audit_logs: Strictly append-only immutability
+CREATE OR REPLACE FUNCTION public.prevent_audit_log_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+BEGIN
+  RAISE EXCEPTION 'Security Exception: Admin audit logs are immutable and cannot be modified or deleted.'
+    USING ERRCODE = '42501';
+END;
+$$;
+
+ALTER FUNCTION public.prevent_audit_log_mutation() OWNER TO postgres;
+
+DROP TRIGGER IF EXISTS trg_prevent_audit_log_mutation ON public.admin_audit_logs;
+CREATE TRIGGER trg_prevent_audit_log_mutation
+  BEFORE UPDATE OR DELETE ON public.admin_audit_logs
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_audit_log_mutation();
+
+-- K. Automated Admin Audit Triggers for sensitive marketplace governance operations
+CREATE OR REPLACE FUNCTION public.log_admin_governance_action()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, auth, pg_temp
+AS $$
+DECLARE
+  v_action TEXT;
+  v_target_id TEXT;
+  v_details JSONB;
+BEGIN
+  IF NOT public.is_sarvex_admin() THEN
+    RETURN NULL;
+  END IF;
+
+  IF TG_TABLE_NAME = 'seller_shops' AND TG_OP = 'UPDATE' THEN
+    IF NEW.approval_status IS NOT DISTINCT FROM OLD.approval_status
+       AND NEW.commission_rate IS NOT DISTINCT FROM OLD.commission_rate THEN
+      RETURN NULL;
+    END IF;
+    v_action := CASE
+      WHEN NEW.approval_status IS DISTINCT FROM OLD.approval_status THEN 'seller_status_changed'
+      ELSE 'seller_commission_changed'
+    END;
+    v_target_id := NEW.id::text;
+    v_details := jsonb_build_object(
+      'shop_name', NEW.shop_name,
+      'old_status', OLD.approval_status,
+      'new_status', NEW.approval_status,
+      'old_commission', OLD.commission_rate,
+      'new_commission', NEW.commission_rate
+    );
+  ELSIF TG_TABLE_NAME = 'products' THEN
+    IF TG_OP = 'UPDATE' AND NEW.is_featured IS NOT DISTINCT FROM OLD.is_featured AND NEW.badge IS NOT DISTINCT FROM OLD.badge THEN
+      RETURN NULL;
+    END IF;
+    v_action := CASE WHEN TG_OP = 'DELETE' THEN 'product_deleted' ELSE 'product_moderated' END;
+    v_target_id := COALESCE(NEW.id, OLD.id)::text;
+    v_details := jsonb_build_object(
+      'product_name', COALESCE(NEW.product_name, OLD.product_name),
+      'badge', COALESCE(NEW.badge, OLD.badge),
+      'is_featured', COALESCE(NEW.is_featured, OLD.is_featured)
+    );
+  ELSIF TG_TABLE_NAME IN ('categories', 'banners', 'seller_payouts') THEN
+    v_action := TG_TABLE_NAME || '_' || lower(TG_OP);
+    v_target_id := CASE
+      WHEN TG_TABLE_NAME = 'categories' THEN COALESCE(NEW.id, OLD.id)::text
+      ELSE COALESCE(NEW.id, OLD.id)::text
+    END;
+    v_details := COALESCE(to_jsonb(NEW), to_jsonb(OLD));
+  ELSE
+    RETURN NULL;
+  END IF;
+
+  INSERT INTO public.admin_audit_logs (actor_id, actor_role, action, target_table, target_id, details)
+  VALUES (
+    auth.uid(),
+    COALESCE(NULLIF(current_setting('request.jwt.claim.role', true), ''), session_user),
+    v_action,
+    TG_TABLE_NAME,
+    v_target_id,
+    COALESCE(v_details, '{}'::jsonb)
+  );
+
+  RETURN NULL;
+END;
+$$;
+
+ALTER FUNCTION public.log_admin_governance_action() OWNER TO postgres;
+
+DROP TRIGGER IF EXISTS trg_audit_seller_shops ON public.seller_shops;
+CREATE TRIGGER trg_audit_seller_shops
+  AFTER UPDATE ON public.seller_shops
+  FOR EACH ROW
+  EXECUTE FUNCTION public.log_admin_governance_action();
+
+DROP TRIGGER IF EXISTS trg_audit_products ON public.products;
+CREATE TRIGGER trg_audit_products
+  AFTER UPDATE OR DELETE ON public.products
+  FOR EACH ROW
+  EXECUTE FUNCTION public.log_admin_governance_action();
+
+DROP TRIGGER IF EXISTS trg_audit_categories ON public.categories;
+CREATE TRIGGER trg_audit_categories
+  AFTER INSERT OR UPDATE OR DELETE ON public.categories
+  FOR EACH ROW
+  EXECUTE FUNCTION public.log_admin_governance_action();
+
+DROP TRIGGER IF EXISTS trg_audit_banners ON public.banners;
+CREATE TRIGGER trg_audit_banners
+  AFTER INSERT OR UPDATE OR DELETE ON public.banners
+  FOR EACH ROW
+  EXECUTE FUNCTION public.log_admin_governance_action();
+
+DROP TRIGGER IF EXISTS trg_audit_seller_payouts ON public.seller_payouts;
+CREATE TRIGGER trg_audit_seller_payouts
+  AFTER INSERT OR UPDATE ON public.seller_payouts
+  FOR EACH ROW
+  EXECUTE FUNCTION public.log_admin_governance_action();
 
 -- ============================================================================
 -- 12. HARDENED TRANSACTIONAL CHECKOUT RPC
@@ -2483,6 +3973,7 @@ DECLARE
   v_payload_hash TEXT;
   v_result JSONB;
   v_clean_key TEXT;
+  v_order_item_id UUID;
 BEGIN
   -- 1. Authentication check: Mandatory authenticated checkout
   v_customer_id := auth.uid();
@@ -2498,26 +3989,31 @@ BEGIN
     END IF;
 
     -- Compute deterministic SHA-256 payload fingerprint
-    v_payload_hash := encode(digest(
-      TRIM(p_customer_name) || '|' ||
-      TRIM(p_customer_phone) || '|' ||
-      COALESCE(TRIM(p_customer_email), '') || '|' ||
-      TRIM(p_shipping_address) || '|' ||
-      TRIM(p_city) || '|' ||
-      TRIM(p_state) || '|' ||
-      TRIM(p_pincode) || '|' ||
-      p_items::text,
-      'sha256'
-    ), 'hex');
+    v_payload_hash := pg_catalog.encode(
+      pg_catalog.sha256(
+        pg_catalog.convert_to(
+          TRIM(p_customer_name) || '|' ||
+          TRIM(p_customer_phone) || '|' ||
+          COALESCE(TRIM(p_customer_email), '') || '|' ||
+          TRIM(p_shipping_address) || '|' ||
+          TRIM(p_city) || '|' ||
+          TRIM(p_state) || '|' ||
+          TRIM(p_pincode) || '|' ||
+          p_items::text,
+          'UTF8'
+        )
+      ),
+      'hex'
+    );
 
     -- Serialize checkout execution on (customer_id, idempotency_key)
     PERFORM pg_advisory_xact_lock(hashtextextended('sarvex_order_idempotency:' || v_customer_id::text || ':' || v_clean_key, 0));
 
     -- Check existing idempotency record within 24-hour retention window
-    SELECT response_payload, request_hash
+    SELECT response_payload, request_hash 
     INTO v_cached_response, v_cached_hash
     FROM public.order_idempotency_keys
-    WHERE customer_id = v_customer_id
+    WHERE customer_id = v_customer_id 
       AND idempotency_key = v_clean_key
       AND created_at >= (NOW() - INTERVAL '24 hours');
 
@@ -2569,7 +4065,7 @@ BEGIN
 
   -- Validate optional customer email format
   IF p_customer_email IS NOT NULL AND TRIM(p_customer_email) != '' THEN
-    IF LENGTH(TRIM(p_customer_email)) > 150 OR
+    IF LENGTH(TRIM(p_customer_email)) > 150 OR 
        TRIM(p_customer_email) !~* '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$' THEN
       RAISE EXCEPTION 'Invalid customer email address format.';
     END IF;
@@ -2586,13 +4082,13 @@ BEGIN
     IF jsonb_typeof(v_elem) != 'object' THEN
       RAISE EXCEPTION 'Each cart item must be a JSON object.';
     END IF;
-    IF (v_elem->>'product_id') IS NULL OR
+    IF (v_elem->>'product_id') IS NULL OR 
        (v_elem->>'product_id') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
       RAISE EXCEPTION 'Invalid or missing product_id UUID in cart items.';
     END IF;
     -- Strictly bounded regex prevents integer overflow before type casting
-    IF (v_elem->>'quantity') IS NULL OR
-       (v_elem->>'quantity') !~ '^[1-9][0-9]{0,2}$' OR
+    IF (v_elem->>'quantity') IS NULL OR 
+       (v_elem->>'quantity') !~ '^[1-9][0-9]{0,2}$' OR 
        (v_elem->>'quantity')::integer > 50 THEN
       RAISE EXCEPTION 'Invalid quantity in cart items: must be a positive integer between 1 and 50.';
     END IF;
@@ -2602,7 +4098,7 @@ BEGIN
 
   -- 4. Aggregate duplicate cart entries, lock rows deterministically, validate seller approval & stock
   FOR v_group IN
-    SELECT
+    SELECT 
       (item->>'product_id')::UUID AS prod_id,
       SUM((item->>'quantity')::INTEGER) AS total_qty
     FROM jsonb_array_elements(p_items) AS item
@@ -2614,12 +4110,12 @@ BEGIN
     END IF;
 
     -- Row-level lock on product row joining seller_shops
-    SELECT
-      p.id,
-      p.product_name,
-      p.price_inr,
-      p.stock_quantity,
-      p.seller_shop_id,
+    SELECT 
+      p.id, 
+      p.product_name, 
+      p.price_inr, 
+      p.stock_quantity, 
+      p.seller_shop_id, 
       p.image_url,
       s.shop_name,
       s.approval_status AS seller_status,
@@ -2636,13 +4132,13 @@ BEGIN
 
     -- Verify Seller Store is Approved (NULL-safe comparison)
     IF v_prod.seller_status IS DISTINCT FROM 'approved' THEN
-      RAISE EXCEPTION 'Product "%" cannot be purchased because seller store "%" is not approved or active.',
+      RAISE EXCEPTION 'Product "%" cannot be purchased because seller store "%" is not approved or active.', 
         v_prod.product_name, v_prod.shop_name;
     END IF;
 
     -- Verify Stock: NULL stock is strictly invalid; requested quantity must be available
     IF v_prod.stock_quantity IS NULL OR v_prod.stock_quantity < v_group.total_qty THEN
-      RAISE EXCEPTION 'Insufficient stock for "%". Available: %, Requested: %',
+      RAISE EXCEPTION 'Insufficient stock for "%". Available: %, Requested: %', 
         v_prod.product_name, COALESCE(v_prod.stock_quantity::text, 'NULL'), v_group.total_qty;
     END IF;
 
@@ -2714,18 +4210,18 @@ BEGIN
 
   -- 6. Insert Order Items & Deduct Stock Atomically
   FOR v_group IN
-    SELECT
+    SELECT 
       (item->>'product_id')::UUID AS prod_id,
       SUM((item->>'quantity')::INTEGER) AS total_qty
     FROM jsonb_array_elements(p_items) AS item
     GROUP BY (item->>'product_id')::UUID
     ORDER BY (item->>'product_id')::UUID
   LOOP
-    SELECT
-      p.id,
-      p.product_name,
-      p.price_inr,
-      p.seller_shop_id,
+    SELECT 
+      p.id, 
+      p.product_name, 
+      p.price_inr, 
+      p.seller_shop_id, 
       p.image_url,
       COALESCE(s.commission_rate, 10.0) AS commission_rate
     INTO v_prod
@@ -2744,6 +4240,8 @@ BEGIN
     v_commission_amount := ROUND((v_item_subtotal * v_commission_rate / 100.0), 2);
     v_seller_payable := v_item_subtotal - v_commission_amount;
 
+    v_order_item_id := gen_random_uuid();
+
     INSERT INTO public.order_items (
       id,
       order_id,
@@ -2758,7 +4256,7 @@ BEGIN
       image_url,
       item_status
     ) VALUES (
-      gen_random_uuid(),
+      v_order_item_id,
       v_order_id,
       v_prod.id,
       v_prod.seller_shop_id,
@@ -2772,9 +4270,28 @@ BEGIN
       'placed'
     );
 
+    INSERT INTO sarvex_internal.order_rpc_context (
+      txid, backend_pid, operation, order_id, order_item_id, product_id, expected_stock_delta
+    ) VALUES (
+      txid_current(), pg_backend_pid(), 'place_order', v_order_id, v_order_item_id, v_prod.id, -v_group.total_qty
+    );
+
     UPDATE public.products
     SET stock_quantity = stock_quantity - v_group.total_qty, updated_at = NOW()
-    WHERE id = v_prod.id;
+    WHERE id = v_prod.id
+      AND stock_quantity >= v_group.total_qty;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Insufficient stock during atomic checkout deduction for "%".', v_prod.product_name
+        USING ERRCODE = 'P0001';
+    END IF;
+
+    DELETE FROM sarvex_internal.order_rpc_context
+    WHERE txid = txid_current()
+      AND backend_pid = pg_backend_pid()
+      AND operation = 'place_order'
+      AND order_id = v_order_id
+      AND order_item_id = v_order_item_id;
   END LOOP;
 
   -- 7. Clear customer cart
@@ -2840,6 +4357,154 @@ $$;
 
 ALTER FUNCTION public.place_sarvex_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB) OWNER TO postgres;
 
+-- 12b. HARDENED CUSTOMER / ADMIN ORDER CANCELLATION RPC WITH ATOMIC STOCK RESTORATION
+CREATE OR REPLACE FUNCTION public.cancel_sarvex_order(p_order_id UUID)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, auth, pg_temp
+AS $$
+DECLARE
+  v_caller_uid UUID;
+  v_order RECORD;
+  v_item RECORD;
+  v_blocked_count INTEGER := 0;
+BEGIN
+  v_caller_uid := auth.uid();
+  IF v_caller_uid IS NULL AND NOT public.is_sarvex_admin() THEN
+    RAISE EXCEPTION 'Authentication required to cancel an order.' USING ERRCODE = '42501';
+  END IF;
+
+  IF p_order_id IS NULL THEN
+    RAISE EXCEPTION 'Order ID is required.' USING ERRCODE = '22023';
+  END IF;
+
+  -- 1. Unlocked pre-check: reject unknown orders or unauthorized callers before acquiring row locks
+  SELECT id, customer_id
+  INTO v_order
+  FROM public.orders
+  WHERE id = p_order_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Order not found.' USING ERRCODE = 'P0002';
+  END IF;
+
+  IF v_order.customer_id IS DISTINCT FROM v_caller_uid AND NOT public.is_sarvex_admin() THEN
+    RAISE EXCEPTION 'Unauthorized: You do not own this order.' USING ERRCODE = '42501';
+  END IF;
+
+  -- 2. Canonical Lock Order Step 1: Lock ALL order_items of this order deterministically before public.orders
+  -- Matches seller status update lock order (order_items -> trg_sync_parent_order_status -> orders) to prevent 40P01 deadlocks
+  PERFORM 1
+  FROM public.order_items
+  WHERE order_id = p_order_id
+  ORDER BY id
+  FOR UPDATE;
+
+  -- 3. Canonical Lock Order Step 2: Lock parent order and re-verify ownership & status post-lock (zero TOCTOU)
+  SELECT id, order_code, customer_id, status
+  INTO v_order
+  FROM public.orders
+  WHERE id = p_order_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Order not found.' USING ERRCODE = 'P0002';
+  END IF;
+
+  IF v_order.customer_id IS DISTINCT FROM v_caller_uid AND NOT public.is_sarvex_admin() THEN
+    RAISE EXCEPTION 'Unauthorized: You do not own this order.' USING ERRCODE = '42501';
+  END IF;
+
+  IF v_order.status = 'cancelled' THEN
+    RETURN jsonb_build_object('success', true, 'order_id', v_order.id, 'order_code', v_order.order_code, 'status', 'cancelled');
+  END IF;
+
+  IF NOT public.is_sarvex_admin() AND v_order.status NOT IN ('placed', 'confirmed') THEN
+    RAISE EXCEPTION 'Order cannot be cancelled after packing or dispatch (current status: %).', v_order.status
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF NOT public.is_sarvex_admin() THEN
+    SELECT COUNT(*) INTO v_blocked_count
+    FROM public.order_items
+    WHERE order_id = v_order.id
+      AND item_status IN ('packed', 'shipped', 'out_for_delivery', 'delivered');
+
+    IF v_blocked_count > 0 THEN
+      RAISE EXCEPTION 'One or more items in this order have already been packed or dispatched and cannot be cancelled by the customer.'
+        USING ERRCODE = '22023';
+    END IF;
+  END IF;
+
+  -- 4. Canonical Lock Order Step 3: Lock products in deterministic product_id order, restore stock, and cancel items
+  FOR v_item IN
+    SELECT id, product_id, quantity, item_status
+    FROM public.order_items
+    WHERE order_id = v_order.id
+      AND item_status <> 'cancelled'
+    ORDER BY product_id NULLS LAST, id
+  LOOP
+    IF NOT public.is_sarvex_admin() AND v_item.item_status NOT IN ('placed', 'confirmed') THEN
+      RAISE EXCEPTION 'One or more items in this order have already been packed or dispatched and cannot be cancelled by the customer.'
+        USING ERRCODE = '22023';
+    END IF;
+
+    IF v_item.product_id IS NOT NULL THEN
+      PERFORM 1 FROM public.products WHERE id = v_item.product_id FOR UPDATE;
+
+      INSERT INTO sarvex_internal.order_rpc_context (
+        txid, backend_pid, operation, order_id, order_item_id, product_id, expected_stock_delta
+      ) VALUES (
+        txid_current(), pg_backend_pid(), 'cancel_order_stock', v_order.id, v_item.id, v_item.product_id, v_item.quantity
+      );
+
+      UPDATE public.products
+      SET stock_quantity = COALESCE(stock_quantity, 0) + v_item.quantity,
+          updated_at = NOW()
+      WHERE id = v_item.product_id;
+
+      DELETE FROM sarvex_internal.order_rpc_context
+      WHERE txid = txid_current()
+        AND backend_pid = pg_backend_pid()
+        AND operation = 'cancel_order_stock'
+        AND order_id = v_order.id
+        AND order_item_id = v_item.id;
+    END IF;
+
+    INSERT INTO sarvex_internal.order_rpc_context (
+      txid, backend_pid, operation, order_id, order_item_id, product_id, expected_stock_delta
+    ) VALUES (
+      txid_current(), pg_backend_pid(), 'cancel_order_item', v_order.id, v_item.id, v_item.product_id, NULL
+    );
+
+    UPDATE public.order_items
+    SET item_status = 'cancelled'
+    WHERE id = v_item.id;
+
+    DELETE FROM sarvex_internal.order_rpc_context
+    WHERE txid = txid_current()
+      AND backend_pid = pg_backend_pid()
+      AND operation = 'cancel_order_item'
+      AND order_id = v_order.id
+      AND order_item_id = v_item.id;
+  END LOOP;
+
+  UPDATE public.orders
+  SET status = 'cancelled', updated_at = NOW()
+  WHERE id = v_order.id;
+
+  RETURN jsonb_build_object(
+    'success', true,
+    'order_id', v_order.id,
+    'order_code', v_order.order_code,
+    'status', 'cancelled'
+  );
+END;
+$$;
+
+ALTER FUNCTION public.cancel_sarvex_order(UUID) OWNER TO postgres;
+
 -- ============================================================================
 -- 13. SECURE HELPFUL VOTE RPC WITH DUPLICATE PROTECTION
 -- ============================================================================
@@ -2866,7 +4531,7 @@ BEGIN
 
   -- Verify target review exists, lock row, and prevent author self-voting
   SELECT customer_id INTO v_author_id
-  FROM public.reviews
+  FROM public.reviews 
   WHERE id = p_review_id
   FOR UPDATE;
 
@@ -2899,22 +4564,36 @@ BEGIN
 END;
 $$;
 
+ALTER FUNCTION public.vote_review_helpful(UUID) OWNER TO postgres;
+
 -- ============================================================================
--- 14. EXPLICIT FUNCTION GRANTS & REVOCATIONS
+-- 14. EXPLICIT FUNCTION GRANTS, DEFAULT PRIVILEGES & REVOCATIONS
 -- ============================================================================
+-- Harden defaults as well as existing objects. Supabase's project-level defaults can
+-- otherwise re-grant broad rights to every future public table/function/sequence.
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  REVOKE ALL ON TABLES FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  REVOKE ALL ON SEQUENCES FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC, anon, authenticated;
+
 REVOKE ALL ON FUNCTION public.is_sarvex_admin() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.is_sarvex_admin() TO authenticated;
 GRANT EXECUTE ON FUNCTION public.is_sarvex_admin() TO service_role;
--- Anon grant is strictly required so that public SELECT policies (e.g., on products and seller_shops)
+-- Anon grant is strictly required so that public SELECT policies (e.g., on products and banners)
 -- can evaluate is_sarvex_admin(). The function returns FALSE for anon callers, preventing any escalation.
 GRANT EXECUTE ON FUNCTION public.is_sarvex_admin() TO anon;
 
-REVOKE ALL ON FUNCTION public.claim_sarvex_admin_seat() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.claim_sarvex_admin_seat() FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.claim_sarvex_admin_seat() TO authenticated;
 GRANT EXECUTE ON FUNCTION public.claim_sarvex_admin_seat() TO service_role;
 
-REVOKE ALL ON FUNCTION public.bootstrap_first_admin() FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.bootstrap_first_admin() TO service_role;
+REVOKE ALL ON FUNCTION public.bootstrap_first_admin(TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.bootstrap_first_admin(TEXT) TO service_role;
+
+REVOKE ALL ON FUNCTION public.bootstrap_first_admin_for_user(UUID) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.bootstrap_first_admin_for_user(UUID) TO service_role;
 
 REVOKE ALL ON FUNCTION public.is_seller_shop_owner(UUID) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.is_seller_shop_owner(UUID) TO authenticated;
@@ -2928,124 +4607,164 @@ GRANT EXECUTE ON FUNCTION public.is_approved_seller_shop(UUID) TO service_role;
 -- Anon grant is required so public SELECT policy on products can evaluate is_approved_seller_shop
 GRANT EXECUTE ON FUNCTION public.is_approved_seller_shop(UUID) TO anon;
 
-REVOKE ALL ON FUNCTION public.has_verified_purchase(UUID, UUID) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.get_approved_seller_profiles() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.get_approved_seller_profiles() TO anon, authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.get_seller_order_delivery_header(UUID) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.get_seller_order_delivery_header(UUID) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.has_verified_purchase(UUID, UUID) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.has_verified_purchase(UUID, UUID) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.has_verified_purchase(UUID, UUID) TO service_role;
 
-REVOKE ALL ON FUNCTION public.order_has_seller_item(UUID) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.order_has_seller_item(UUID) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.order_has_seller_item(UUID) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.order_has_seller_item(UUID) TO service_role;
-GRANT EXECUTE ON FUNCTION public.order_has_seller_item(UUID) TO anon;
 
-REVOKE ALL ON FUNCTION public.is_order_customer(UUID) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.is_order_customer(UUID) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.is_order_customer(UUID) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.is_order_customer(UUID) TO service_role;
-GRANT EXECUTE ON FUNCTION public.is_order_customer(UUID) TO anon;
 
 -- place_sarvex_order: Strictly authenticated and service_role (NO anon execution)
-REVOKE ALL ON FUNCTION public.place_sarvex_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.place_sarvex_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.place_sarvex_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.place_sarvex_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB) TO service_role;
 
-REVOKE ALL ON FUNCTION public.place_sarvex_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.place_sarvex_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, TEXT) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.place_sarvex_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, TEXT) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.place_sarvex_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, TEXT) TO service_role;
 
-REVOKE ALL ON FUNCTION public.vote_review_helpful(UUID) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.vote_review_helpful(UUID) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.vote_review_helpful(UUID) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.vote_review_helpful(UUID) TO service_role;
 
--- Harden defaults as well as existing objects. Supabase's project-level defaults can
--- otherwise re-grant broad rights to every future public table/function/sequence.
--- The migration runs as postgres; explicitly remove public-client defaults for that owner.
-ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
-  REVOKE ALL ON TABLES FROM PUBLIC, anon, authenticated;
-ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
-  REVOKE ALL ON SEQUENCES FROM PUBLIC, anon, authenticated;
-ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
-  REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.cancel_sarvex_order(UUID) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.cancel_sarvex_order(UUID) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.cancel_sarvex_order(UUID) TO service_role;
 
--- Table & View Privileges: reset inherited/legacy grants before applying least privilege.
--- REVOKE ALL is essential: GRANT of a narrow set does not remove old explicit TRUNCATE/DDL grants.
-REVOKE ALL ON TABLE
-  public.seller_shops, public.customer_profiles, public.products, public.cart_items,
-  public.orders, public.order_items, public.order_idempotency_keys, public.reviews,
-  public.review_helpful_votes, public.wishlist_items, public.sarvex_admin_allowlist,
-  public.categories
-FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.is_payout_shop_owner(UUID) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_payout_shop_owner(UUID) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.is_payout_shop_owner(UUID) TO service_role;
 
-GRANT SELECT, INSERT, UPDATE ON TABLE public.seller_shops TO authenticated;
-GRANT SELECT, INSERT, UPDATE ON TABLE public.customer_profiles TO authenticated;
-GRANT SELECT ON TABLE public.products TO anon, authenticated;
-GRANT INSERT, UPDATE, DELETE ON TABLE public.products TO authenticated;
-GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.cart_items TO authenticated;
-GRANT SELECT ON TABLE public.orders TO authenticated;
-GRANT SELECT ON TABLE public.order_items TO authenticated;
-GRANT UPDATE (item_status) ON TABLE public.order_items TO authenticated;
-GRANT SELECT ON TABLE public.order_idempotency_keys TO authenticated;
-GRANT SELECT ON TABLE public.reviews TO anon, authenticated;
-GRANT INSERT, UPDATE, DELETE ON TABLE public.reviews TO authenticated;
-GRANT SELECT ON TABLE public.review_helpful_votes TO authenticated;
-GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.wishlist_items TO authenticated;
-GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.sarvex_admin_allowlist TO authenticated;
-GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.categories TO authenticated;
-GRANT SELECT ON TABLE public.categories TO anon;
-
--- Public seller discovery exposes only the columns projected by the safe sellers view.
-GRANT SELECT (id, shop_name, owner_name, city, state, pincode, approval_status, rating, created_at)
-  ON TABLE public.seller_shops TO anon;
-
-GRANT ALL ON TABLE
-  public.seller_shops, public.customer_profiles, public.products, public.cart_items,
-  public.orders, public.order_items, public.order_idempotency_keys, public.reviews,
-  public.review_helpful_votes, public.wishlist_items, public.sarvex_admin_allowlist,
-  public.categories
-TO service_role;
-
--- Compatibility views execute with caller privileges and respect underlying RLS.
-REVOKE ALL ON TABLE public.profiles, public.sellers, public.seller_order_items_view
-  FROM PUBLIC, anon, authenticated;
-GRANT SELECT ON TABLE public.profiles TO authenticated;
-GRANT SELECT ON TABLE public.sellers TO anon, authenticated;
-GRANT SELECT ON TABLE public.seller_order_items_view TO authenticated;
-GRANT ALL ON TABLE public.profiles, public.sellers, public.seller_order_items_view TO service_role;
-
--- Function privileges: only three read-only helpers are callable anonymously for public RLS.
-REVOKE ALL ON FUNCTION public.is_sarvex_admin() FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.is_sarvex_admin() TO anon, authenticated, service_role;
-REVOKE ALL ON FUNCTION public.is_seller_shop_owner(UUID) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.is_seller_shop_owner(UUID) TO anon, authenticated, service_role;
-REVOKE ALL ON FUNCTION public.is_approved_seller_shop(UUID) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.is_approved_seller_shop(UUID) TO anon, authenticated, service_role;
-
--- Authenticated-only helper/RPC functions; never expose order/purchase predicates to anon.
-REVOKE ALL ON FUNCTION public.claim_sarvex_admin_seat() FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.claim_sarvex_admin_seat() TO authenticated, service_role;
-REVOKE ALL ON FUNCTION public.has_verified_purchase(UUID, UUID) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.has_verified_purchase(UUID, UUID) TO authenticated, service_role;
-REVOKE ALL ON FUNCTION public.order_has_seller_item(UUID) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.order_has_seller_item(UUID) TO authenticated, service_role;
-REVOKE ALL ON FUNCTION public.is_order_customer(UUID) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.is_order_customer(UUID) TO authenticated, service_role;
-REVOKE ALL ON FUNCTION public.place_sarvex_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.place_sarvex_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB) TO authenticated, service_role;
-REVOKE ALL ON FUNCTION public.place_sarvex_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, TEXT) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.place_sarvex_order(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, TEXT) TO authenticated, service_role;
-REVOKE ALL ON FUNCTION public.vote_review_helpful(UUID) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.vote_review_helpful(UUID) TO authenticated, service_role;
-REVOKE ALL ON FUNCTION public.bootstrap_first_admin() FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.bootstrap_first_admin() TO service_role;
-
--- Trigger-only SECURITY DEFINER functions must not be callable as browser RPCs.
+-- Trigger-only SECURITY DEFINER functions must never be callable as browser RPCs.
 REVOKE ALL ON FUNCTION public.handle_new_sarvex_user() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.handle_new_sarvex_user() TO service_role;
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'supabase_auth_admin') THEN
+    EXECUTE 'GRANT EXECUTE ON FUNCTION public.handle_new_sarvex_user() TO supabase_auth_admin';
+  END IF;
+END $$;
 REVOKE ALL ON FUNCTION public.protect_customer_account_role() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.protect_seller_shop_status() FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.protect_product_fields() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.protect_order_item_fields() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.protect_product_fields() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.protect_and_verify_review() FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.sync_parent_order_status() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.sync_product_review_stats() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.sync_review_helpful_count() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.sync_parent_order_status() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.protect_customer_address() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.protect_seller_payouts() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.prevent_audit_log_mutation() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.log_admin_governance_action() FROM PUBLIC, anon, authenticated;
+
+-- Table & View Privileges: Strict least-privilege isolation
+-- seller_shops privilege isolation (Table-level revocation strips all privileges on table and all columns)
+REVOKE ALL ON TABLE public.seller_shops FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE ON TABLE public.seller_shops TO authenticated;
+GRANT ALL ON TABLE public.seller_shops TO service_role;
+
+-- customer_profiles privilege isolation
+REVOKE ALL ON TABLE public.customer_profiles FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE ON TABLE public.customer_profiles TO authenticated;
+GRANT ALL ON TABLE public.customer_profiles TO service_role;
+
+-- products privilege isolation
+REVOKE ALL ON TABLE public.products FROM PUBLIC;
+GRANT SELECT ON TABLE public.products TO anon, authenticated, service_role;
+GRANT INSERT, UPDATE, DELETE ON TABLE public.products TO authenticated;
+GRANT ALL ON TABLE public.products TO service_role;
+
+-- cart_items privilege isolation
+REVOKE ALL ON TABLE public.cart_items FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.cart_items TO authenticated;
+GRANT ALL ON TABLE public.cart_items TO service_role;
+
+-- orders privilege isolation
+REVOKE ALL ON TABLE public.orders FROM PUBLIC, anon;
+GRANT SELECT ON TABLE public.orders TO authenticated;
+GRANT ALL ON TABLE public.orders TO service_role;
+
+-- order_items privilege isolation
+REVOKE ALL ON TABLE public.order_items FROM PUBLIC, anon;
+GRANT SELECT ON TABLE public.order_items TO authenticated;
+GRANT UPDATE (item_status) ON TABLE public.order_items TO authenticated;
+GRANT ALL ON TABLE public.order_items TO service_role;
+
+-- order_idempotency_keys privilege isolation (SELECT only; writes strictly via place_sarvex_order RPC)
+REVOKE ALL ON TABLE public.order_idempotency_keys FROM PUBLIC, anon;
+GRANT SELECT ON TABLE public.order_idempotency_keys TO authenticated;
+GRANT ALL ON TABLE public.order_idempotency_keys TO service_role;
+
+-- reviews privilege isolation
+REVOKE ALL ON TABLE public.reviews FROM PUBLIC;
+GRANT SELECT ON TABLE public.reviews TO anon, authenticated, service_role;
+GRANT INSERT, UPDATE, DELETE ON TABLE public.reviews TO authenticated;
+GRANT ALL ON TABLE public.reviews TO service_role;
+
+-- review_helpful_votes privilege isolation (Protects voter user IDs from anonymous harvesting; client writes strictly via vote_review_helpful RPC)
+REVOKE ALL ON TABLE public.review_helpful_votes FROM PUBLIC, anon;
+GRANT SELECT ON TABLE public.review_helpful_votes TO authenticated;
+GRANT ALL ON TABLE public.review_helpful_votes TO service_role;
+
+-- wishlist_items privilege isolation
+REVOKE ALL ON TABLE public.wishlist_items FROM PUBLIC, anon;
+GRANT SELECT, INSERT, DELETE ON TABLE public.wishlist_items TO authenticated;
+GRANT ALL ON TABLE public.wishlist_items TO service_role;
+
+-- sarvex_admin_allowlist privilege isolation
+REVOKE ALL ON TABLE public.sarvex_admin_allowlist FROM PUBLIC, anon;
+GRANT SELECT ON TABLE public.sarvex_admin_allowlist TO authenticated;
+GRANT ALL ON TABLE public.sarvex_admin_allowlist TO service_role;
+
+-- categories privilege isolation (Admin RLS enforces write isolation)
+REVOKE ALL ON TABLE public.categories FROM PUBLIC;
+GRANT SELECT ON TABLE public.categories TO anon, authenticated, service_role;
+GRANT INSERT, UPDATE, DELETE ON TABLE public.categories TO authenticated;
+GRANT ALL ON TABLE public.categories TO service_role;
+
+-- customer_addresses privilege isolation
+REVOKE ALL ON TABLE public.customer_addresses FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.customer_addresses TO authenticated;
+GRANT ALL ON TABLE public.customer_addresses TO service_role;
+
+-- banners privilege isolation
+REVOKE ALL ON TABLE public.banners FROM PUBLIC, anon;
+GRANT SELECT ON TABLE public.banners TO anon, authenticated, service_role;
+GRANT INSERT, UPDATE, DELETE ON TABLE public.banners TO authenticated;
+GRANT ALL ON TABLE public.banners TO service_role;
+
+-- seller_payouts privilege isolation
+REVOKE ALL ON TABLE public.seller_payouts FROM PUBLIC, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.seller_payouts TO authenticated;
+GRANT ALL ON TABLE public.seller_payouts TO service_role;
+
+-- admin_audit_logs privilege isolation (append-only via SECURITY DEFINER triggers)
+REVOKE ALL ON TABLE public.admin_audit_logs FROM PUBLIC, anon;
+GRANT SELECT ON TABLE public.admin_audit_logs TO authenticated;
+GRANT ALL ON TABLE public.admin_audit_logs TO service_role;
+
+-- profiles view: Authenticated users view their own profile; anonymous access blocked
+REVOKE ALL ON TABLE public.profiles FROM PUBLIC, anon;
+GRANT SELECT ON TABLE public.profiles TO authenticated, service_role;
+
+-- sellers view: Public discovery for approved shops only
+REVOKE ALL ON TABLE public.sellers FROM PUBLIC;
+GRANT SELECT ON TABLE public.sellers TO anon, authenticated, service_role;
+
+-- seller_order_items_view: Authenticated sellers and platform admins only (NO anon access)
+REVOKE ALL ON TABLE public.seller_order_items_view FROM PUBLIC, anon;
+GRANT SELECT ON TABLE public.seller_order_items_view TO authenticated, service_role;
 
 -- ============================================================================
 -- 15. ROW LEVEL SECURITY (RLS) POLICIES — IDEMPOTENT & RECURSION-FREE
@@ -3072,6 +4791,13 @@ ALTER TABLE public.wishlist_items FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.categories ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sarvex_admin_allowlist ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sarvex_admin_allowlist FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.customer_addresses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.customer_addresses FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.banners ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.seller_payouts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.seller_payouts FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.admin_audit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.admin_audit_logs FORCE ROW LEVEL SECURITY;
 
 -- ----------------------------------------------------------------------------
 -- customer_profiles: Private access only (No public SELECT)
@@ -3085,7 +4811,7 @@ DROP POLICY IF EXISTS "Users can create their own profile" ON public.customer_pr
 CREATE POLICY "Users can create their own profile"
   ON public.customer_profiles FOR INSERT
   WITH CHECK (
-    auth.uid() = owner_id
+    auth.uid() = owner_id 
     AND (account_role IS NULL OR account_role = 'customer' OR public.is_sarvex_admin())
   );
 
@@ -3104,16 +4830,11 @@ CREATE POLICY "Sellers and Admins view seller shops"
   ON public.seller_shops FOR SELECT
   USING ((auth.uid() IS NOT NULL AND owner_id = auth.uid()) OR public.is_sarvex_admin());
 
-DROP POLICY IF EXISTS "Public can view approved seller shops" ON public.seller_shops;
-CREATE POLICY "Public can view approved seller shops"
-  ON public.seller_shops FOR SELECT
-  USING (approval_status = 'approved');
-
 DROP POLICY IF EXISTS "Authenticated users can register a shop" ON public.seller_shops;
 CREATE POLICY "Authenticated users can register a shop"
   ON public.seller_shops FOR INSERT
   WITH CHECK (
-    approval_status = 'pending'
+    approval_status = 'pending' 
     AND auth.uid() = owner_id
   );
 
@@ -3184,7 +4905,8 @@ CREATE POLICY "Users can delete their own cart items"
   USING (auth.uid() = owner_id);
 
 -- ----------------------------------------------------------------------------
--- orders: Direct INSERT blocked for regular users; created only via place_sarvex_order RPC
+-- orders: Direct INSERT and direct UPDATE are intentionally blocked at the privilege layer (authenticated holds SELECT only).
+-- Orders are created strictly via place_sarvex_order RPC; status changes flow through order_items rollup (trg_sync_parent_order_status) or cancel_sarvex_order(UUID).
 -- Multi-vendor isolation: Customers and Admins only on base table. Sellers use seller_order_items_view.
 -- ----------------------------------------------------------------------------
 DROP POLICY IF EXISTS "Customers and Sellers view relevant orders" ON public.orders;
@@ -3193,7 +4915,6 @@ CREATE POLICY "Customers and Admins view relevant orders"
   ON public.orders FOR SELECT
   USING (
     (auth.uid() IS NOT NULL AND customer_id = auth.uid())
-    OR public.order_has_seller_item(id)
     OR public.is_sarvex_admin()
   );
 
@@ -3203,6 +4924,7 @@ CREATE POLICY "Only admins or trusted procedures create orders"
   ON public.orders FOR INSERT
   WITH CHECK (public.is_sarvex_admin());
 
+-- Retained as fail-closed RLS completeness guard (service_role/Harbor parity); direct authenticated UPDATE remains revoked above.
 DROP POLICY IF EXISTS "Only Admins can update global order status" ON public.orders;
 CREATE POLICY "Only Admins can update global order status"
   ON public.orders FOR UPDATE
@@ -3308,7 +5030,7 @@ CREATE POLICY "Users can manage their own wishlist"
   WITH CHECK (auth.uid() = owner_id);
 
 -- ----------------------------------------------------------------------------
--- categories
+-- categories (Command-specific admin policies avoid duplicate permissive SELECT)
 -- ----------------------------------------------------------------------------
 DROP POLICY IF EXISTS "Public read categories" ON public.categories;
 CREATE POLICY "Public read categories"
@@ -3316,24 +5038,101 @@ CREATE POLICY "Public read categories"
   USING (true);
 
 DROP POLICY IF EXISTS "Admins manage categories" ON public.categories;
-CREATE POLICY "Admins manage categories"
-  ON public.categories FOR ALL
-  USING (public.is_sarvex_admin())
-  WITH CHECK (public.is_sarvex_admin());
+DROP POLICY IF EXISTS "Admins insert categories" ON public.categories;
+CREATE POLICY "Admins insert categories"
+  ON public.categories FOR INSERT
+  WITH CHECK ((SELECT public.is_sarvex_admin()));
+
+DROP POLICY IF EXISTS "Admins update categories" ON public.categories;
+CREATE POLICY "Admins update categories"
+  ON public.categories FOR UPDATE
+  USING ((SELECT public.is_sarvex_admin()))
+  WITH CHECK ((SELECT public.is_sarvex_admin()));
+
+DROP POLICY IF EXISTS "Admins delete categories" ON public.categories;
+CREATE POLICY "Admins delete categories"
+  ON public.categories FOR DELETE
+  USING ((SELECT public.is_sarvex_admin()));
 
 -- ----------------------------------------------------------------------------
--- sarvex_admin_allowlist
+-- sarvex_admin_allowlist (Single ALL policy covers SELECT + writes without overlap)
 -- ----------------------------------------------------------------------------
 DROP POLICY IF EXISTS "Only admins view admin allowlist" ON public.sarvex_admin_allowlist;
-CREATE POLICY "Only admins view admin allowlist"
-  ON public.sarvex_admin_allowlist FOR SELECT
-  USING (public.is_sarvex_admin());
-
 DROP POLICY IF EXISTS "Only admins manage admin allowlist" ON public.sarvex_admin_allowlist;
 CREATE POLICY "Only admins manage admin allowlist"
   ON public.sarvex_admin_allowlist FOR ALL
-  USING (public.is_sarvex_admin())
-  WITH CHECK (public.is_sarvex_admin());
+  USING ((SELECT public.is_sarvex_admin()))
+  WITH CHECK ((SELECT public.is_sarvex_admin()));
+
+-- ----------------------------------------------------------------------------
+-- customer_addresses
+-- ----------------------------------------------------------------------------
+DROP POLICY IF EXISTS "Users manage their own addresses" ON public.customer_addresses;
+CREATE POLICY "Users manage their own addresses"
+  ON public.customer_addresses FOR ALL
+  USING (auth.uid() = owner_id OR public.is_sarvex_admin())
+  WITH CHECK (auth.uid() = owner_id OR public.is_sarvex_admin());
+
+-- ----------------------------------------------------------------------------
+-- banners (Command-specific admin policies avoid duplicate permissive SELECT)
+-- ----------------------------------------------------------------------------
+DROP POLICY IF EXISTS "Public view active banners" ON public.banners;
+CREATE POLICY "Public view active banners"
+  ON public.banners FOR SELECT
+  USING (is_active = true OR (SELECT public.is_sarvex_admin()));
+
+DROP POLICY IF EXISTS "Admins manage banners" ON public.banners;
+DROP POLICY IF EXISTS "Admins insert banners" ON public.banners;
+CREATE POLICY "Admins insert banners"
+  ON public.banners FOR INSERT
+  WITH CHECK ((SELECT public.is_sarvex_admin()));
+
+DROP POLICY IF EXISTS "Admins update banners" ON public.banners;
+CREATE POLICY "Admins update banners"
+  ON public.banners FOR UPDATE
+  USING ((SELECT public.is_sarvex_admin()))
+  WITH CHECK ((SELECT public.is_sarvex_admin()));
+
+DROP POLICY IF EXISTS "Admins delete banners" ON public.banners;
+CREATE POLICY "Admins delete banners"
+  ON public.banners FOR DELETE
+  USING ((SELECT public.is_sarvex_admin()));
+
+-- ----------------------------------------------------------------------------
+-- seller_payouts (Command-specific admin policies avoid duplicate permissive SELECT)
+-- ----------------------------------------------------------------------------
+DROP POLICY IF EXISTS "Sellers and Admins view seller payouts" ON public.seller_payouts;
+CREATE POLICY "Sellers and Admins view seller payouts"
+  ON public.seller_payouts FOR SELECT
+  USING (
+    (auth.uid() IS NOT NULL AND public.is_payout_shop_owner(seller_shop_id))
+    OR (SELECT public.is_sarvex_admin())
+  );
+
+DROP POLICY IF EXISTS "Admins manage seller payouts" ON public.seller_payouts;
+DROP POLICY IF EXISTS "Admins insert seller payouts" ON public.seller_payouts;
+CREATE POLICY "Admins insert seller payouts"
+  ON public.seller_payouts FOR INSERT
+  WITH CHECK ((SELECT public.is_sarvex_admin()));
+
+DROP POLICY IF EXISTS "Admins update seller payouts" ON public.seller_payouts;
+CREATE POLICY "Admins update seller payouts"
+  ON public.seller_payouts FOR UPDATE
+  USING ((SELECT public.is_sarvex_admin()))
+  WITH CHECK ((SELECT public.is_sarvex_admin()));
+
+DROP POLICY IF EXISTS "Admins delete seller payouts" ON public.seller_payouts;
+CREATE POLICY "Admins delete seller payouts"
+  ON public.seller_payouts FOR DELETE
+  USING ((SELECT public.is_sarvex_admin()));
+
+-- ----------------------------------------------------------------------------
+-- admin_audit_logs (Read-only for admins; written strictly by triggers)
+-- ----------------------------------------------------------------------------
+DROP POLICY IF EXISTS "Only admins view audit logs" ON public.admin_audit_logs;
+CREATE POLICY "Only admins view audit logs"
+  ON public.admin_audit_logs FOR SELECT
+  USING (public.is_sarvex_admin());
 
 -- ============================================================================
 -- 16. STORAGE SECURITY POLICIES: product-images BUCKET
@@ -3341,21 +5140,43 @@ CREATE POLICY "Only admins manage admin allowlist"
 -- Enforces 5MB file size limit and valid image MIME types
 -- ============================================================================
 DO $$
+DECLARE
+  v_storage_schema_exists BOOLEAN := FALSE;
+  v_storage_objects_exists BOOLEAN := FALSE;
+  v_can_manage_storage BOOLEAN := FALSE;
+  v_storage_owner TEXT;
 BEGIN
+  SELECT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'storage'
+  ) INTO v_storage_schema_exists;
+
+  IF NOT v_storage_schema_exists THEN
+    RAISE WARNING 'SKIPPED_STORAGE_HARDENING: schema "storage" does not exist; storage buckets and storage.objects RLS policies were not verified or applied.';
+    RETURN;
+  END IF;
+
+  SELECT
+    TRUE,
+    (
+      pg_catalog.pg_get_userbyid(c.relowner) = current_user
+      OR pg_catalog.pg_has_role(current_user, c.relowner, 'MEMBER')
+      OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = current_user AND rolsuper)
+    ),
+    pg_catalog.pg_get_userbyid(c.relowner)
+  INTO v_storage_objects_exists, v_can_manage_storage, v_storage_owner
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'storage'
+    AND c.relname = 'objects';
+
+  IF NOT COALESCE(v_storage_objects_exists, FALSE) THEN
+    RAISE WARNING 'SKIPPED_STORAGE_HARDENING: table storage.objects does not exist; storage buckets and policies were not verified or applied.';
+    RETURN;
+  END IF;
+
   -- Supabase owns storage.objects with supabase_storage_admin. Never alter managed
-  -- Storage metadata from the postgres migration role. The same policies are tested
-  -- in CI where the disposable fixture is owned by postgres.
-  IF EXISTS (
-    SELECT 1
-    FROM pg_class c
-    JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'storage'
-      AND c.relname = 'objects'
-      AND (
-        pg_get_userbyid(c.relowner) = current_user
-        OR EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND rolsuper)
-      )
-  ) THEN
+  -- Storage metadata or policies when current_user lacks ownership privileges.
+  IF COALESCE(v_can_manage_storage, FALSE) THEN
     -- Ensure product-images bucket exists with 5MB limit and image MIME restrictions
     INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
     VALUES (
@@ -3369,6 +5190,9 @@ BEGIN
       public = true,
       file_size_limit = 5242880,
       allowed_mime_types = ARRAY['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+
+    -- Enable RLS on storage.objects
+    ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
 
     -- 1. Public Read: Anyone can view product images
     DROP POLICY IF EXISTS "Public can view product images" ON storage.objects;
@@ -3511,7 +5335,8 @@ BEGIN
         bucket_id = 'seller-kyc-documents' AND public.is_sarvex_admin()
       );
   ELSE
-    RAISE NOTICE 'Skipping Storage metadata and policy changes: storage.objects is owned by Supabase. Configure Storage buckets and policies through Supabase Dashboard.';
+    RAISE WARNING 'SKIPPED_STORAGE_HARDENING: storage.objects is owned by "%" (current role "%"); skipped Storage bucket metadata, RLS enablement, and storage.objects policy updates. Configure and verify Storage buckets and policies manually in Supabase Dashboard.',
+      COALESCE(v_storage_owner, 'unknown'), current_user;
   END IF;
 END $$;
 

@@ -9,24 +9,37 @@ interface ProductCardProps {
 }
 
 export const ProductCard: React.FC<ProductCardProps> = ({ product, onSelect }) => {
-  const { wishlistIds, toggleWishlist, addToCart, cart } = useMarketplace();
+  const { wishlistIds, toggleWishlist, addToCart, cart, marketplaceWritesEnabled, isSupabaseConnected } = useMarketplace();
   const [justAdded, setJustAdded] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const isWishlisted = wishlistIds.includes(product.id);
   const discountPercent = Math.round(((product.mrp - product.price) / product.mrp) * 100);
   const cartItem = cart.find((i) => i.product.id === product.id);
   const qtyInCart = cartItem ? cartItem.quantity : 0;
+  const writesBlocked = !marketplaceWritesEnabled;
+  const isUnavailable = Boolean(product.isArchived) || product.stock === 0 || writesBlocked;
 
-  const handleAddToCart = (e: React.MouseEvent) => {
+  const handleAddToCart = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    addToCart(product, 1);
-    setJustAdded(true);
-    setTimeout(() => setJustAdded(false), 1400);
+    setActionError(null);
+    try {
+      await addToCart(product, 1);
+      setJustAdded(true);
+      setTimeout(() => setJustAdded(false), 1400);
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to add to cart.');
+    }
   };
 
-  const handleToggleWishlist = (e: React.MouseEvent) => {
+  const handleToggleWishlist = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    toggleWishlist(product.id);
+    setActionError(null);
+    try {
+      await toggleWishlist(product.id);
+    } catch (err: any) {
+      setActionError(err?.message || 'Unable to update wishlist.');
+    }
   };
 
   return (
@@ -66,7 +79,8 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onSelect }) =
           {/* Wishlist Heart */}
           <button
             onClick={handleToggleWishlist}
-            className="absolute top-2 right-2 w-7 h-7 bg-white/90 backdrop-blur-sm rounded-full flex items-center justify-center shadow-sm hover:bg-white transition"
+            disabled={writesBlocked}
+            className="absolute top-2 right-2 w-7 h-7 bg-white/90 backdrop-blur-sm rounded-full flex items-center justify-center shadow-sm hover:bg-white transition disabled:opacity-60"
             aria-label="Wishlist"
           >
             <Heart
@@ -118,13 +132,19 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onSelect }) =
           </div>
 
           {/* Stock info */}
-          {product.stock <= 5 && product.stock > 0 ? (
+          {product.isArchived ? (
+            <p className="text-[10px] text-amber-700 font-medium mt-1">Archived listing</p>
+          ) : product.stock <= 5 && product.stock > 0 ? (
             <p className="text-[10px] text-red-600 font-medium mt-1">
               Only {product.stock} left in stock!
             </p>
           ) : product.stock === 0 ? (
             <p className="text-[10px] text-gray-400 font-medium mt-1">Out of stock</p>
           ) : null}
+
+          {actionError && (
+            <p className="text-[10px] text-red-600 font-medium mt-1 leading-tight">{actionError}</p>
+          )}
         </div>
       </div>
 
@@ -132,7 +152,7 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onSelect }) =
       <div className="p-2.5 pt-0">
         <button
           onClick={handleAddToCart}
-          disabled={product.stock === 0}
+          disabled={isUnavailable}
           className={`w-full py-1.5 px-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition tap-effect ${
             justAdded
               ? 'bg-emerald-600 text-white'
@@ -141,7 +161,11 @@ export const ProductCard: React.FC<ProductCardProps> = ({ product, onSelect }) =
               : 'bg-[#1e3a8a] text-white hover:bg-blue-800'
           } disabled:bg-gray-200 disabled:text-gray-400 disabled:cursor-not-allowed`}
         >
-          {justAdded ? (
+          {writesBlocked ? (
+            <span>Writes Paused</span>
+          ) : product.isArchived ? (
+            <span>Archived</span>
+          ) : justAdded ? (
             <>
               <Check size={14} /> Added!
             </>

@@ -1,4 +1,9 @@
-name: SARVEX Security and Performance Remediation (Isolated PostgreSQL)
+name: SARVEX First-Admin Edge Function Validation
+
+# Historical V3 PostgreSQL migrations (supabase/migrations/20261120* and
+# scripts/pg-ci/v3-authentic/*) are preserved as immutable historical artifacts.
+# All isolated PostgreSQL 15/16/17 runtime, upgrade, and V4/V4.1..V4.1.5 security
+# tests execute exclusively via .github/workflows/postgres-runtime.yml.
 
 on:
   workflow_dispatch:
@@ -6,12 +11,6 @@ on:
     branches:
       - main
     paths:
-      - "supabase/migrations/20261120090000_sarvex_security_remediation_v3.sql"
-      - "supabase/migrations/20261120100000_sarvex_first_admin_bootstrap.sql"
-      - "supabase/migrations/20261120110000_sarvex_performance_tuning_v1.sql"
-      - "supabase/tests/first-admin-bootstrap-smoke.sql"
-      - "supabase/tests/security-remediation-v3-smoke.sql"
-      - "supabase/tests/performance-tuning-v1-smoke.sql"
       - "supabase/functions/bootstrap-first-admin/**"
       - ".github/workflows/security-remediation-v3.yml"
 
@@ -19,88 +18,18 @@ permissions:
   contents: read
 
 concurrency:
-  group: sarvex-security-performance-remediation-${{ github.ref }}
+  group: sarvex-edge-security-validation-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  isolated-postgres:
-    name: PostgreSQL ${{ matrix.pg }} isolated remediation test
+  edge-function-validation:
+    name: First-admin Edge Function Deno & security check
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        pg: ["15", "16", "17"]
-    services:
-      postgres:
-        image: postgres:${{ matrix.pg }}
-        env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d postgres"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      PGHOST: localhost
-      PGPORT: 5432
-      PGUSER: postgres
-      PGPASSWORD: postgres
-      PGDATABASE: postgres
+    timeout-minutes: 10
+
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-
-      - name: Install PostgreSQL client
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y postgresql-client
-
-      - name: Bootstrap isolated Supabase-compatible interfaces
-        run: psql -v ON_ERROR_STOP=1 -f supabase/tests/bootstrap-supabase.sql
-
-      - name: Apply SARVEX base migration in disposable database
-        run: psql -v ON_ERROR_STOP=1 -f supabase-production-migration.sql
-
-      - name: Verify base migration
-        run: psql -v ON_ERROR_STOP=1 -f supabase/tests/baseline-security-smoke.sql
-
-      - name: Apply existing additive security follow-up in disposable database
-        run: psql -v ON_ERROR_STOP=1 -f supabase-production-security-followup.sql
-
-      - name: Verify existing follow-up
-        run: psql -v ON_ERROR_STOP=1 -f supabase/tests/security-followup-smoke.sql
-
-      - name: Apply registered security remediation migration (test database only)
-        run: psql -v ON_ERROR_STOP=1 -f supabase/migrations/20261120090000_sarvex_security_remediation_v3.sql
-
-      - name: Verify registered security remediation migration
-        run: psql -v ON_ERROR_STOP=1 -f supabase/tests/security-remediation-v3-smoke.sql
-
-      - name: Apply one-time first-admin migration (test database only)
-        run: psql -v ON_ERROR_STOP=1 -f supabase/migrations/20261120100000_sarvex_first_admin_bootstrap.sql
-
-      - name: Verify one-time first-admin bootstrap
-        run: psql -v ON_ERROR_STOP=1 -f supabase/tests/first-admin-bootstrap-smoke.sql
-
-      - name: Apply performance tuning migration (test database only)
-        run: psql -v ON_ERROR_STOP=1 -f supabase/migrations/20261120110000_sarvex_performance_tuning_v1.sql
-
-      - name: Verify performance tuning invariants
-        run: psql -v ON_ERROR_STOP=1 -f supabase/tests/performance-tuning-v1-smoke.sql
-
-  edge-function-typecheck:
-    name: First-admin Edge Function type check
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
 
@@ -108,6 +37,18 @@ jobs:
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
+
+      - name: Verify fail-closed Edge Function & write-freeze boundaries
+        run: |
+          test -f supabase/functions/bootstrap-first-admin/index.ts
+          if grep -REq "(sb_secret_[A-Za-z0-9_-]{10,}|eyJ[A-Za-z0-9_-]{10,}|[a-z0-9-]+\.supabase\.co)" supabase/functions/bootstrap-first-admin/; then
+            echo "::error::Hardcoded project URL, JWT, or secret key detected inside Edge Function source."
+            exit 1
+          fi
+          grep -qF "bootstrap_first_admin_for_user" supabase/functions/bootstrap-first-admin/index.ts
+          grep -qF "email_confirmed_at" supabase/functions/bootstrap-first-admin/index.ts
+          grep -qF "SARVEX_FIRST_ADMIN_EMAIL" supabase/functions/bootstrap-first-admin/index.ts
+          grep -qF "export const MARKETPLACE_WRITES_ENABLED = false;" src/lib/marketplaceStore.ts
 
       - name: Type-check first-admin Edge Function
         run: deno check --no-lock supabase/functions/bootstrap-first-admin/index.ts

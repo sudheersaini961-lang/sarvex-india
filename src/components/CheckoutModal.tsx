@@ -1,22 +1,25 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   X,
   Truck,
   ShieldCheck,
   CheckCircle,
   MapPin,
-  Phone,
   User,
-  Building
+  Check,
+  BookmarkCheck,
 } from 'lucide-react';
 import { useMarketplace } from '../lib/marketplaceStore';
-import { Order } from '../types/marketplace';
+import { Order, CustomerAddress } from '../types/marketplace';
 
-const INDIAN_STATES = [
+export const INDIAN_STATES = [
   'Andhra Pradesh',
+  'Arunachal Pradesh',
   'Assam',
   'Bihar',
+  'Chhattisgarh',
   'Delhi',
+  'Goa',
   'Gujarat',
   'Haryana',
   'Himachal Pradesh',
@@ -26,14 +29,20 @@ const INDIAN_STATES = [
   'Kerala',
   'Madhya Pradesh',
   'Maharashtra',
+  'Manipur',
+  'Meghalaya',
+  'Mizoram',
+  'Nagaland',
   'Odisha',
   'Punjab',
   'Rajasthan',
+  'Sikkim',
   'Tamil Nadu',
   'Telangana',
+  'Tripura',
   'Uttar Pradesh',
   'Uttarakhand',
-  'West Bengal'
+  'West Bengal',
 ];
 
 interface CheckoutModalProps {
@@ -49,46 +58,158 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   onOrderSuccess,
   onOpenAuth,
 }) => {
-  const { cart, cartTotalAmount, placeOrder, currentUser, checkoutEnabled } = useMarketplace();
+  const {
+    cart,
+    cartTotalAmount,
+    placeOrder,
+    currentUser,
+    addresses,
+    saveCustomerAddress,
+    marketplaceWritesEnabled,
+    isSupabaseConnected,
+  } = useMarketplace();
 
-  const [fullName, setFullName] = useState(currentUser?.fullName || '');
-  const [phone, setPhone] = useState(currentUser?.phone || '');
+  const writesBlocked = !marketplaceWritesEnabled;
+  const writesFrozenNotice = isSupabaseConnected && !marketplaceWritesEnabled;
+  const hasArchivedItem = cart.some((item) => Boolean(item.product.isArchived));
+
+  const [selectedAddressId, setSelectedAddressId] = useState<string>('new');
+  const [addressLabel, setAddressLabel] = useState('Home');
+  const [fullName, setFullName] = useState('');
+  const [phone, setPhone] = useState('');
   const [address, setAddress] = useState('');
   const [city, setCity] = useState('');
-  const [state, setState] = useState('');
+  const [state, setState] = useState('Maharashtra');
   const [pincode, setPincode] = useState('');
+  const [saveAddressForLater, setSaveAddressForLater] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+
+  const applySavedAddress = (addr: CustomerAddress) => {
+    setSelectedAddressId(addr.id);
+    setAddressLabel(addr.label);
+    setFullName(addr.fullName);
+    setPhone(addr.phone);
+    setAddress(addr.addressLine);
+    setCity(addr.city);
+    setState(addr.state || 'Maharashtra');
+    setPincode(addr.pincode);
+    setSaveAddressForLater(false);
+  };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setErrorMsg('');
+    if (addresses.length > 0) {
+      const def = addresses.find((a) => a.isDefault) || addresses[0];
+      applySavedAddress(def);
+    } else if (currentUser) {
+      setSelectedAddressId('new');
+      setFullName(currentUser.fullName || '');
+      setPhone(currentUser.phone || '');
+      setAddress(currentUser.address || '');
+      setCity(currentUser.city || '');
+      setState(currentUser.state || 'Maharashtra');
+      setPincode(currentUser.pincode || '');
+      setSaveAddressForLater(true);
+    }
+  }, [isOpen, currentUser?.id, addresses.length]);
 
   if (!isOpen) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
-    if (!checkoutEnabled) {
-      setErrorMsg('Checkout is paused until the database security migration is deployed and verified. No order has been placed.');
+
+    if (writesBlocked) {
+      setErrorMsg(
+        writesFrozenNotice
+          ? 'Marketplace writes are currently paused. COD order placement is temporarily disabled.'
+          : 'Connect Supabase and ensure marketplace writes are enabled before placing an order.'
+      );
       return;
     }
+
+    if (hasArchivedItem) {
+      setErrorMsg('Your cart contains an archived item. Remove it before placing an order.');
+      return;
+    }
+
     if (!currentUser) {
-      setErrorMsg('Please sign in before placing a Cash on Delivery order.');
+      setErrorMsg(
+        'Authentication required: Please log in or create an account to place a Cash on Delivery order.'
+      );
+      if (onOpenAuth) onOpenAuth();
       return;
     }
+
+    if (
+      !fullName.trim() ||
+      !phone.trim() ||
+      !address.trim() ||
+      !city.trim() ||
+      !state.trim() ||
+      !pincode.trim()
+    ) {
+      setErrorMsg('Please fill in all delivery address fields including State.');
+      return;
+    }
+
+    if (address.trim().length < 5) {
+      setErrorMsg('Detailed delivery address must be at least 5 characters.');
+      return;
+    }
+
+    if (!/^[0-9]{10}$/.test(phone.trim())) {
+      setErrorMsg('Please enter a valid 10-digit Indian mobile number.');
+      return;
+    }
+
+    if (!/^[1-9][0-9]{5}$/.test(pincode.trim())) {
+      setErrorMsg('Please enter a valid 6-digit Indian PIN code (first digit 1-9).');
+      return;
+    }
+
+    if (cart.length === 0) {
+      setErrorMsg('Your cart is empty.');
+      return;
+    }
+
     setIsSubmitting(true);
     try {
+      if (saveAddressForLater && selectedAddressId === 'new') {
+        try {
+          await saveCustomerAddress({
+            label: addressLabel.trim() || 'Home',
+            fullName: fullName.trim(),
+            phone: phone.trim(),
+            addressLine: address.trim(),
+            city: city.trim(),
+            state: state.trim(),
+            pincode: pincode.trim(),
+            isDefault: addresses.length === 0,
+          });
+        } catch {
+          // Do not block order placement if optional address-book save hits a non-critical error
+        }
+      }
+
       const order = await placeOrder({
-        customerName: fullName,
-        customerPhone: phone,
-        shippingAddress: address,
-        city,
-        state,
-        pincode
+        customerName: fullName.trim(),
+        customerPhone: phone.trim(),
+        customerEmail: currentUser?.email,
+        shippingAddress: address.trim(),
+        city: city.trim(),
+        state: state.trim(),
+        pincode: pincode.trim(),
       });
-      onOrderSuccess(order);
-      onClose();
-    } catch (error) {
-      setErrorMsg(error instanceof Error ? error.message : 'SARVEX could not confirm your order. Please try again.');
-    } finally {
+
       setIsSubmitting(false);
+      onClose();
+      onOrderSuccess(order);
+    } catch (err: any) {
+      setIsSubmitting(false);
+      setErrorMsg(err?.message || 'Could not place order. Please try again.');
     }
   };
 
@@ -100,9 +221,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           <div>
             <h3 className="font-bold text-base flex items-center gap-1.5">
               <Truck size={18} className="text-orange-400" />
-              {checkoutEnabled ? 'Secure COD Checkout' : 'Checkout temporarily paused'}
+              Cash on Delivery Checkout
             </h3>
-            <p className="text-[11px] text-blue-200">{checkoutEnabled ? 'Pay in cash when your order is delivered' : 'Orders remain paused until database safeguards are verified'}</p>
+            <p className="text-[11px] text-blue-200">Doorstep Delivery • Pay When Received</p>
           </div>
           <button
             onClick={onClose}
@@ -115,6 +236,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
         {/* Scrollable Form Body */}
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-4 space-y-4">
+          {writesBlocked && (
+            <div className="p-3 bg-amber-50 border border-amber-200 text-amber-900 text-xs rounded-xl font-medium">
+              Marketplace writes are paused by the safety freeze. Order placement is temporarily disabled.
+            </div>
+          )}
+
           {errorMsg && (
             <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl font-medium">
               {errorMsg}
@@ -125,7 +252,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs space-y-2">
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-amber-900 flex items-center gap-1.5">
-                  <ShieldCheck size={16} className="text-[#f97316]" /> Checkout is paused
+                  <ShieldCheck size={16} className="text-[#f97316]" /> Login Required for COD
                 </span>
                 {onOpenAuth && (
                   <button
@@ -138,15 +265,79 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 )}
               </div>
               <p className="text-[11px] text-amber-800 leading-tight">
-                Sign in to your SARVEX account before placing an order.
+                To protect buyers and sellers, Cash on Delivery checkout requires an authenticated SARVEX account.
               </p>
+            </div>
+          )}
+
+          {/* Saved Address Book Selector */}
+          {currentUser && addresses.length > 0 && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <h4 className="text-xs font-bold text-gray-900 uppercase tracking-wider flex items-center gap-1.5">
+                  <BookmarkCheck size={14} className="text-[#1e3a8a]" /> Saved Addresses
+                </h4>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedAddressId('new');
+                    setAddressLabel('Home');
+                    setFullName(currentUser.fullName || '');
+                    setPhone(currentUser.phone || '');
+                    setAddress('');
+                    setCity('');
+                    setState('Maharashtra');
+                    setPincode('');
+                    setSaveAddressForLater(true);
+                  }}
+                  className={`text-[11px] font-bold px-2 py-0.5 rounded-lg border ${
+                    selectedAddressId === 'new'
+                      ? 'bg-[#1e3a8a] text-white border-[#1e3a8a]'
+                      : 'text-[#1e3a8a] border-blue-200 bg-blue-50'
+                  }`}
+                >
+                  + New Address
+                </button>
+              </div>
+              <div className="grid grid-cols-1 gap-1.5">
+                {addresses.map((addr) => {
+                  const selected = selectedAddressId === addr.id;
+                  return (
+                    <button
+                      type="button"
+                      key={addr.id}
+                      onClick={() => applySavedAddress(addr)}
+                      className={`text-left p-2.5 rounded-xl border text-xs transition ${
+                        selected
+                          ? 'bg-blue-50 border-[#1e3a8a] ring-1 ring-[#1e3a8a]'
+                          : 'bg-gray-50 border-gray-200 hover:bg-gray-100'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between mb-0.5">
+                        <span className="font-bold text-gray-900">
+                          {addr.label} • {addr.fullName}
+                        </span>
+                        {addr.isDefault && (
+                          <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded">
+                            Default
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-gray-600 truncate">
+                        {addr.addressLine}, {addr.city}, {addr.state} - {addr.pincode}
+                      </p>
+                      <p className="text-[10px] text-gray-500 font-mono">+91 {addr.phone}</p>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
 
           {/* Delivery Address Section */}
           <div className="space-y-3">
             <h4 className="text-xs font-bold text-gray-900 uppercase tracking-wider flex items-center gap-1.5">
-              <MapPin size={14} className="text-[#f97316]" /> Delivery Address (India)
+              <MapPin size={14} className="text-[#f97316]" /> Delivery Details (India)
             </h4>
 
             <div>
@@ -168,7 +359,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
             <div>
               <label className="text-[11px] font-semibold text-gray-700 block mb-1">
-                10-Digit Mobile Number (For Delivery OTP) *
+                10-Digit Mobile Number *
               </label>
               <div className="relative flex">
                 <span className="inline-flex items-center px-2.5 text-xs font-bold bg-gray-100 border border-r-0 border-gray-300 rounded-l-lg text-gray-700">
@@ -225,7 +416,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   onChange={(e) => setState(e.target.value)}
                   className="w-full text-xs px-2.5 py-2 border border-gray-300 rounded-lg bg-white focus:ring-2 focus:ring-[#1e3a8a] focus:outline-none"
                 >
-                  <option value="" disabled>Select your state</option>
                   {INDIAN_STATES.map((s) => (
                     <option key={s} value={s}>
                       {s}
@@ -235,38 +425,66 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               </div>
             </div>
 
-            <div>
-              <label className="text-[11px] font-semibold text-gray-700 block mb-1">
-                Postal PIN Code (6 digits) *
-              </label>
-              <input
-                type="text"
-                pattern="[0-9]{6}"
-                maxLength={6}
-                required
-                value={pincode}
-                onChange={(e) => setPincode(e.target.value.replace(/\D/g, ''))}
-                placeholder="110016"
-                className="w-full text-xs px-3 py-2 border border-gray-300 rounded-lg font-mono focus:ring-2 focus:ring-[#1e3a8a] focus:outline-none"
-              />
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="text-[11px] font-semibold text-gray-700 block mb-1">
+                  Postal PIN Code (6 digits) *
+                </label>
+                <input
+                  type="text"
+                  pattern="[1-9][0-9]{5}"
+                  maxLength={6}
+                  required
+                  value={pincode}
+                  onChange={(e) => setPincode(e.target.value.replace(/\D/g, ''))}
+                  placeholder="110016"
+                  className="w-full text-xs px-3 py-2 border border-gray-300 rounded-lg font-mono focus:ring-2 focus:ring-[#1e3a8a] focus:outline-none"
+                />
+              </div>
+              {selectedAddressId === 'new' && currentUser && (
+                <div>
+                  <label className="text-[11px] font-semibold text-gray-700 block mb-1">
+                    Address Label
+                  </label>
+                  <select
+                    value={addressLabel}
+                    onChange={(e) => setAddressLabel(e.target.value)}
+                    className="w-full text-xs px-2.5 py-2 border border-gray-300 rounded-lg bg-white focus:ring-2 focus:ring-[#1e3a8a] focus:outline-none"
+                  >
+                    <option value="Home">Home</option>
+                    <option value="Office">Office</option>
+                    <option value="Other">Other</option>
+                  </select>
+                </div>
+              )}
             </div>
+
+            {selectedAddressId === 'new' && currentUser && (
+              <label className="flex items-center gap-2 text-xs text-gray-700 pt-1 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={saveAddressForLater}
+                  onChange={(e) => setSaveAddressForLater(e.target.checked)}
+                  className="rounded border-gray-300 text-[#1e3a8a]"
+                />
+                <span>Save this delivery address to my address book</span>
+              </label>
+            )}
           </div>
 
-          {/* Cash on Delivery status */}
-          <div className={`rounded-xl p-3.5 space-y-2 border ${checkoutEnabled ? 'border-blue-200 bg-blue-50/60' : 'border-amber-200 bg-amber-50/60'}`}>
+          {/* Payment Method Selector */}
+          <div className="border border-emerald-200 bg-emerald-50/60 rounded-xl p-3.5 space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-gray-900 flex items-center gap-1.5">
-                <ShieldCheck size={16} className="text-[#1e3a8a]" />
-                {checkoutEnabled ? 'Cash on Delivery' : 'COD checkout is paused'}
+              <span className="text-xs font-bold text-emerald-950 flex items-center gap-1.5">
+                <ShieldCheck size={16} className="text-emerald-600" />
+                Payment Method: Cash on Delivery
               </span>
-              <span className="text-[10px] font-bold px-2 py-1 rounded-full bg-white text-[#1e3a8a] border border-blue-200">
-                {checkoutEnabled ? 'PAY ON DELIVERY' : 'NOT ACTIVE'}
+              <span className="w-5 h-5 rounded-full bg-emerald-600 text-white flex items-center justify-center">
+                <Check size={12} strokeWidth={3} />
               </span>
             </div>
-            <p className="text-[11px] text-gray-700 leading-normal">
-              {checkoutEnabled
-                ? 'Pay the delivery amount in cash when your parcel arrives. No online payment is collected.'
-                : 'No order will be created until the production database security checks are completed.'}
+            <p className="text-[11px] text-emerald-800 leading-normal">
+              Zero advance payment. Pay ₹{cartTotalAmount.toLocaleString('en-IN')} at delivery when your package arrives.
             </p>
           </div>
 
@@ -295,19 +513,22 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             </div>
           </div>
 
-          {/* Sticky Place Order Button */}
           <div className="pt-2">
             <button
               type="submit"
-              disabled={!checkoutEnabled || !currentUser || cart.length === 0 || isSubmitting}
+              disabled={isSubmitting || cart.length === 0 || writesBlocked || hasArchivedItem}
               className="w-full py-3.5 bg-gradient-to-r from-[#ea580c] to-[#f97316] hover:from-orange-600 hover:to-orange-700 text-white font-black text-sm rounded-xl shadow-lg transition tap-effect flex items-center justify-center gap-2 disabled:opacity-50"
             >
               {isSubmitting ? (
-                <span>Confirming COD Order...</span>
+                <span>Confirming Order...</span>
+              ) : writesBlocked ? (
+                <span>Checkout Paused (Write Freeze Active)</span>
               ) : (
                 <>
                   <CheckCircle size={18} />
-                  <span>{checkoutEnabled ? 'Place Cash on Delivery Order' : 'Checkout paused — no order can be placed'}</span>
+                  <span>
+                    Place Cash on Delivery Order (₹{cartTotalAmount.toLocaleString('en-IN')})
+                  </span>
                 </>
               )}
             </button>

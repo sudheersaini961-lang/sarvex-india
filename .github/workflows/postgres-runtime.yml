@@ -1,139 +1,143 @@
-name: SARVEX PostgreSQL Runtime Tests
+name: PostgreSQL Runtime & Security Verification
 
 on:
   workflow_dispatch:
-  pull_request:
-    branches:
-      - main
-    paths:
-      - "supabase-production-migration.sql"
-      - "supabase/tests/**"
-      - ".github/workflows/postgres-runtime.yml"
   push:
     branches:
       - main
     paths:
-      - "supabase-production-migration.sql"
-      - "supabase/tests/**"
-      - ".github/workflows/postgres-runtime.yml"
+      - '*.sql'
+      - '**/*.sql'
+      - 'scripts/pg-ci/**'
+      - '.github/workflows/postgres-runtime.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - '*.sql'
+      - '**/*.sql'
+      - 'scripts/pg-ci/**'
+      - '.github/workflows/postgres-runtime.yml'
 
 permissions:
   contents: read
 
-concurrency:
-  group: sarvex-postgres-runtime-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  migration-runtime:
-    name: PostgreSQL ${{ matrix.pg }} migration runtime
+  postgres-runtime-tests:
+    name: PostgreSQL ${{ matrix.pg_version }} Security & Runtime Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        pg: ["15", "16", "17"]
+        pg_version: ['15', '16', '17']
+
     services:
       postgres:
-        image: postgres:${{ matrix.pg }}
+        image: postgres:${{ matrix.pg_version }}
         env:
-          POSTGRES_PASSWORD: postgres
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: sarvex_ci_ephemeral_password
           POSTGRES_DB: postgres
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres -d postgres"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      PGHOST: localhost
-      PGPORT: 5432
-      PGUSER: postgres
-      PGPASSWORD: postgres
-      PGDATABASE: postgres
+          --health-cmd="pg_isready -U postgres -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          persist-credentials: false
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Install PostgreSQL client
+      - name: Ensure PostgreSQL client tools are available
         run: |
-          sudo apt-get update
-          sudo apt-get install -y postgresql-client
-
-      - name: Bootstrap isolated Supabase auth and storage interfaces
-        run: psql -v ON_ERROR_STOP=1 -f supabase/tests/bootstrap-supabase.sql
-
-      - name: Apply production migration (first run)
-        run: psql -v ON_ERROR_STOP=1 -f supabase-production-migration.sql
-
-      - name: Verify baseline migration security invariants
-        run: psql -v ON_ERROR_STOP=1 -f supabase/tests/baseline-security-smoke.sql
-
-      - name: Apply additive production security follow-up
-        run: psql -v ON_ERROR_STOP=1 -f supabase-production-security-followup.sql
-
-      - name: Verify additive production security invariants
-        run: psql -v ON_ERROR_STOP=1 -f supabase/tests/security-followup-smoke.sql
-
-      - name: Verify COD checkout, stock reservation and idempotency
-        run: psql -v ON_ERROR_STOP=1 -f supabase/tests/cod-checkout-smoke.sql
-
-      - name: Reapply production migration (idempotency check)
-        run: psql -v ON_ERROR_STOP=1 -f supabase-production-migration.sql
-
-      - name: Verify security invariants after reapplication
-        run: psql -v ON_ERROR_STOP=1 -f supabase/tests/baseline-security-smoke.sql
-
-      - name: Create isolated legacy-schema upgrade database
-        run: createdb sarvex_legacy
-
-      - name: Reproduce existing Live starter schema and rows
-        run: |
-          psql -d sarvex_legacy -v ON_ERROR_STOP=1 -f supabase/tests/bootstrap-supabase.sql
-          psql -d sarvex_legacy -v ON_ERROR_STOP=1 -f supabase/tests/legacy-live-schema-fixture.sql
-
-      - name: Apply migration to legacy schema and preserve existing records
-        run: |
-          psql -d sarvex_legacy -v ON_ERROR_STOP=1 -f supabase-production-migration.sql
-          psql -d sarvex_legacy -v ON_ERROR_STOP=1 -f supabase-production-security-followup.sql
-          psql -d sarvex_legacy -v ON_ERROR_STOP=1 -f supabase/tests/security-followup-smoke.sql
-          psql -d sarvex_legacy -v ON_ERROR_STOP=1 -f supabase/tests/baseline-security-smoke.sql
-          psql -d sarvex_legacy -v ON_ERROR_STOP=1 -f supabase/tests/legacy-upgrade-smoke.sql
-          psql -d sarvex_legacy -v ON_ERROR_STOP=1 -f supabase/tests/cod-checkout-smoke.sql
-
-      - name: Reapply migration to legacy schema (idempotency)
-        run: |
-          psql -d sarvex_legacy -v ON_ERROR_STOP=1 -f supabase-production-migration.sql
-          psql -d sarvex_legacy -v ON_ERROR_STOP=1 -f supabase/tests/legacy-upgrade-smoke.sql
-
-      - name: Verify fail-closed RLS and seller KYC policy rejection
-        run: bash supabase/tests/security-negative-probes.sh
-
-  live-supabase-readonly:
-    name: Optional live Supabase REST connectivity check
-    runs-on: ubuntu-latest
-    if: ${{ vars.VITE_SUPABASE_URL != '' && vars.VITE_SUPABASE_ANON_KEY != '' }}
-    steps:
-      - name: Check configured Supabase products endpoint (read-only)
-        env:
-          SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
-          SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          case "$SUPABASE_URL" in
-            https://*) ;;
-            *) echo "Supabase URL must use HTTPS"; exit 1 ;;
-          esac
-          code=$(curl --silent --show-error --output /tmp/sarvex-products.json --write-out "%{http_code}" \
-            --header "apikey: $SUPABASE_ANON_KEY" \
-            --header "Authorization: Bearer $SUPABASE_ANON_KEY" \
-            "$SUPABASE_URL/rest/v1/products?select=id&limit=1")
-          if [ "$code" != "200" ]; then
-            echo "Supabase REST read failed with HTTP $code"
-            exit 1
+          if ! command -v psql >/dev/null 2>&1 || ! command -v pg_isready >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client
           fi
-          jq -e 'type == "array"' /tmp/sarvex-products.json >/dev/null
-          echo "Supabase REST connectivity PASS (read-only products endpoint; no rows or secrets printed)."
+          psql --version
+
+      - name: Verify required SQL migration and CI test files exist
+        run: |
+          for required_file in \
+            supabase-production-migration.sql \
+            supabase-production-migration-v4_1.sql \
+            supabase-production-migration-v4_1_1.sql \
+            20261201065641_sarvex_storage_policy_repair_v4_1_2.sql \
+            20261201071500_sarvex_final_hardening_v4_1_3.sql \
+            20261201073500_sarvex_storage_fail_closed_v4_1_4.sql \
+            20261201080000_sarvex_storage_hardening_v4_1_5.sql \
+            supabase-schema.sql \
+            scripts/pg-ci/run-postgres-tests.sh \
+            scripts/pg-ci/verify-v4_1_2-storage-static.sh \
+            scripts/pg-ci/00-supabase-runtime-stub.sql \
+            scripts/pg-ci/01-legacy-baseline.sql \
+            scripts/pg-ci/02-security-and-functional-tests.sql \
+            scripts/pg-ci/03-negative-tamper-tests.sql \
+            scripts/pg-ci/05-v3-authentic-pre-v4-asserts.sql \
+            scripts/pg-ci/06a-v3-authentic-seed-p1.sql \
+            scripts/pg-ci/06b-v3-authentic-seed-p2.sql \
+            scripts/pg-ci/07-v4-authentic-post-asserts.sql \
+            scripts/pg-ci/08-v4_1-security-functional-tests.sql \
+            scripts/pg-ci/09-v4_1-concurrency-lock-tests.sql \
+            scripts/pg-ci/10-v4_1-post-asserts.sql \
+            scripts/pg-ci/11-v4_1-bootstrap-zero-admin-test.sql \
+            scripts/pg-ci/v3-authentic/01_supabase-production-migration.sql \
+            scripts/pg-ci/v3-authentic/02_supabase-production-security-followup.sql \
+            scripts/pg-ci/v3-authentic/03_20261120090000_sarvex_security_remediation_v3.sql \
+            scripts/pg-ci/v3-authentic/04_20261120100000_sarvex_first_admin_bootstrap.sql \
+            scripts/pg-ci/v3-authentic/05_20261120110000_sarvex_performance_tuning_v1.sql; do
+            if [ ! -f "$required_file" ]; then
+              echo "::error::Missing required file: $required_file"
+              exit 1
+            fi
+          done
+
+      - name: Verify SHA-256 checksums of required CI runner and SQL artifacts
+        run: |
+          sha256sum --check <<'EOF'
+          c52146359d9d86074061d013909e3c24ed5ca7908afd79ce8a99045671c55f75  scripts/pg-ci/run-postgres-tests.sh
+          3ba0b991824a1b23be92b04f3d17cab8e808c3a50e472d77d99e7eab1c7b4d63  scripts/pg-ci/verify-v4_1_2-storage-static.sh
+          6d1ec4ee59833a0fde0e18f3354de88245cdf76e7a2c2bdfc61856e9fe4e2df1  supabase-production-migration.sql
+          a3119122d1cc6b47e74621fd9095db3b61145d3ca6cceccf9af224e38dcbff03  supabase-production-migration-v4_1.sql
+          152094c0c30e8f09e02021b74195f8c503306848dd903b8e1656877180d56202  supabase-production-migration-v4_1_1.sql
+          0644189ec35cd7e53ebb7bcf94f499ed273f7f92741836844f753d6dcd270774  20261201065641_sarvex_storage_policy_repair_v4_1_2.sql
+          8684d2276560ee0fb3453f9dfeade7db5cf5538e083dc41aa29d89a659d7b798  20261201071500_sarvex_final_hardening_v4_1_3.sql
+          97374619fe2bb9ab50384aab25e68956a3cf62b95952176f5e305965a5d3c0a9  20261201073500_sarvex_storage_fail_closed_v4_1_4.sql
+          f22b2ac8b76c58efc00a7db95e31855c93f253a086d30528a599ed6386fa3731  20261201080000_sarvex_storage_hardening_v4_1_5.sql
+          c5d88b28637dd7e1526f71b8539c1391f52d0b94d4258744d27ff43c5658ae5e  supabase-schema.sql
+          1b1aaac763b8e8d59e3ac149e441a4685b6f18cbf1eabf87254204759f52ca11  scripts/pg-ci/00-supabase-runtime-stub.sql
+          3fc33e68302e8136dc0d558f5387b5704d251f34c6ce81782ba13f5e5c7edb1a  scripts/pg-ci/01-legacy-baseline.sql
+          826d1501a41a0e8fd06894a6f070fceb24c50345b8edc576e493fcc5218eb967  scripts/pg-ci/02-security-and-functional-tests.sql
+          6cbd62c4292a37ac34873323f3ddb97f570f70726ce725b85e484c0f774c4b05  scripts/pg-ci/03-negative-tamper-tests.sql
+          36012bf10d4594274654ff7706cac2b4b33869149331c12fd799f81b5a49ecef  scripts/pg-ci/05-v3-authentic-pre-v4-asserts.sql
+          8366d3c60ac8edd142ba4482a11603687a8f46cc083ab4af472862cc843d1487  scripts/pg-ci/06a-v3-authentic-seed-p1.sql
+          1f5e3d69df7c9235797ce4738b27ec019a8610692777deb1e0b76c261f60c33d  scripts/pg-ci/06b-v3-authentic-seed-p2.sql
+          f52ce048ee3fd3c5268e4774d0269349053f78363ae1ef5c4609b63ccbc13a2a  scripts/pg-ci/07-v4-authentic-post-asserts.sql
+          efdd2d361a0bdd2eb3ff8007c126d7f586871bcebd6f526577c95eb8ed0d371e  scripts/pg-ci/08-v4_1-security-functional-tests.sql
+          bff3e8b72aea30b01c130c6d25fe84052652b08202f4e31fbd6ff91ee58505a8  scripts/pg-ci/09-v4_1-concurrency-lock-tests.sql
+          588f4e80ce084cd30af6274c64ef4e7681283c845c9b925ae02333c11f2d0f13  scripts/pg-ci/10-v4_1-post-asserts.sql
+          f61c30e6413db27b97a6ac89d75bbe7f01824193da6aedf591d748d735bdbce6  scripts/pg-ci/11-v4_1-bootstrap-zero-admin-test.sql
+          9c96e4d6d2c25e50af73b5eb39f90d1e005e6978d09c89e92e29f3d5844ca148  scripts/pg-ci/v3-authentic/01_supabase-production-migration.sql
+          e2b6411cf495be832954f812f2dfa786f81d9027c53e269e42e0f71066f19a12  scripts/pg-ci/v3-authentic/02_supabase-production-security-followup.sql
+          c8ddfcff1b2a349c5e1573388c596a300594ef6abee4c17711344b62a7ef908d  scripts/pg-ci/v3-authentic/03_20261120090000_sarvex_security_remediation_v3.sql
+          eaf3183ee3e6c874ee7f7dbe795c8b4f14105cba5c57239a66340020d9af6b92  scripts/pg-ci/v3-authentic/04_20261120100000_sarvex_first_admin_bootstrap.sql
+          d1c72cc32953be95a8ba672e72e1fd8827a7f6f1124fd7c1e7d539b14b90bdea  scripts/pg-ci/v3-authentic/05_20261120110000_sarvex_performance_tuning_v1.sql
+          EOF
+
+      - name: Run shell syntax and V4.1.2 static storage policy verification
+        run: |
+          bash -n scripts/pg-ci/run-postgres-tests.sh scripts/pg-ci/verify-v4_1_2-storage-static.sh
+          bash scripts/pg-ci/verify-v4_1_2-storage-static.sh
+
+      - name: Run isolated PostgreSQL ${{ matrix.pg_version }} runtime and security tests
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: '5432'
+          PGUSER: postgres
+          PGPASSWORD: sarvex_ci_ephemeral_password
+          PGDATABASE: postgres
+          EXPECTED_PG_MAJOR: ${{ matrix.pg_version }}
+        run: bash scripts/pg-ci/run-postgres-tests.sh

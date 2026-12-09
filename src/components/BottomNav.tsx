@@ -16,10 +16,6 @@ export const BottomNav: React.FC<BottomNavProps> = ({
 }) => {
   const { activeRole, orders, currentSeller } = useMarketplace();
 
-  const pendingSellerOrders = orders.filter((o) =>
-    o.status !== 'delivered' && o.status !== 'cancelled'
-  ).length;
-
   return (
     <nav className="fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-gray-200/90 shadow-[0_-2px_10px_rgba(0,0,0,0.06)] max-w-screen-md mx-auto">
       <div className="flex items-center justify-around h-14 px-1">
@@ -65,7 +61,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
             )}
           </div>
           <span className="text-[10px] mt-0.5">
-            {activeRole === 'seller' ? 'Seller Hub' : 'Sell (₹0 fee)'}
+            {activeRole === 'seller' ? 'Seller Hub' : 'Sell Online'}
           </span>
         </button>
 

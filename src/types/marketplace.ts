@@ -6,11 +6,29 @@ export interface UserProfile {
   fullName: string;
   phone: string;
   role: UserRole;
+  city?: string;
+  state?: string;
+  pincode?: string;
+  address?: string;
   avatarUrl?: string;
   createdAt: string;
 }
 
-export type SellerStatus = 'pending' | 'approved' | 'rejected';
+export interface CustomerAddress {
+  id: string;
+  ownerId: string;
+  label: string;
+  fullName: string;
+  phone: string;
+  addressLine: string;
+  city: string;
+  state: string;
+  pincode: string;
+  isDefault: boolean;
+  createdAt: string;
+}
+
+export type SellerStatus = 'pending' | 'approved' | 'rejected' | 'suspended';
 
 export interface Seller {
   id: string;
@@ -23,12 +41,15 @@ export interface Seller {
   state: string;
   pincode: string;
   pickupAddress: string;
+  upiId?: string;
   bankAccount?: string;
   ifscCode?: string;
-  upiId?: string;
+  kycDocumentPath?: string;
   status: SellerStatus;
-  commissionRate: number; // 0 for zero-fee marketplace
+  commissionRate: number;
   rating: number;
+  isArchived?: boolean;
+  archivedAt?: string;
   createdAt: string;
 }
 
@@ -39,6 +60,24 @@ export interface Category {
   iconName: string;
   imageUrl: string;
   itemCount: number;
+}
+
+export type BannerTheme = 'blue' | 'orange' | 'dark' | 'emerald';
+export type BannerCtaAction = 'explore' | 'register_seller' | 'category';
+
+export interface MarketplaceBanner {
+  id: string;
+  tag: string;
+  title: string;
+  subtitle: string;
+  featureText?: string;
+  ctaText: string;
+  ctaAction: BannerCtaAction;
+  ctaCategory?: string;
+  theme: BannerTheme;
+  sortOrder: number;
+  isActive: boolean;
+  createdAt: string;
 }
 
 export interface Product {
@@ -57,6 +96,9 @@ export interface Product {
   ratingCount: number;
   isCodAvailable: boolean;
   isFeatured?: boolean;
+  isArchived?: boolean;
+  isArchivedByAdmin?: boolean;
+  archivedAt?: string;
   createdAt: string;
 }
 
@@ -95,6 +137,10 @@ export interface OrderItem {
   price: number;
   quantity: number;
   imageUrl: string;
+  itemStatus?: OrderStatus;
+  commissionRate?: number;
+  commissionAmount?: number;
+  sellerPayableAmount?: number;
 }
 
 export interface Order {
@@ -110,6 +156,9 @@ export interface Order {
   pincode: string;
   items: OrderItem[];
   totalAmount: number;
+  activeTotalAmount?: number;
+  cancelledAmount?: number;
+  financialReconciliationStatus?: 'reconciled' | 'quarantined_legacy_mismatch';
   paymentMethod: 'cod';
   status: OrderStatus;
   statusHistory: {
@@ -117,6 +166,44 @@ export interface Order {
     timestamp: string;
     note: string;
   }[];
+  createdAt: string;
+}
+
+export type PayoutStatus = 'pending' | 'processing' | 'settled' | 'failed';
+
+export interface SellerPayout {
+  id: string;
+  sellerShopId: string;
+  grossAmount: number;
+  commissionAmount: number;
+  netPayable: number;
+  payoutStatus: PayoutStatus;
+  referenceNote?: string;
+  settledAt?: string;
+  createdAt: string;
+}
+
+export interface AdminAuditLog {
+  id: string;
+  actorId?: string;
+  actorRole?: string;
+  action: string;
+  targetTable: string;
+  targetId?: string;
+  details: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface CustomerSummary {
+  id: string;
+  ownerId: string;
+  displayName: string;
+  email: string;
+  phone: string;
+  city: string;
+  state: string;
+  pincode: string;
+  accountRole: UserRole;
   createdAt: string;
 }
 
